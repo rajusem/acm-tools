@@ -24,10 +24,12 @@ source "$SCRIPT_DIR/../lib/common.sh"
 
 POOL_RESOURCE=clusterpools.hive.openshift.io
 IMAGE_SET_RESOURCE=clusterimagesets.hive.openshift.io
+IMAGE_UPDATE_IMPACT="Hive deletes and reprovisions unclaimed clusters over time.
+Already-claimed clusters keep their installed release.
+Pending claims can receive an old-release cluster during the rollout."
 
 # Print usage, then the effective target defaults. Needs no cluster and no oc.
-# Globals: reads CLUSTERPOOL_SERVER and CLUSTERPOOL_NAMESPACE (config.sh or the
-#   environment).
+# Globals: reads IMAGE_UPDATE_IMPACT and the target defaults from config.sh.
 usage() {
     cat <<'USAGE'
 Usage:
@@ -56,9 +58,10 @@ Create-pool options:
   --install-config-secret NAME   Use an existing install-config Secret instead
                                  of copying the source template to NEW_POOL-install-config
 
-update-image changes the OpenShift image for future provisioning. Hive can
-replace unclaimed stock. Claimed clusters are updated through their own APIs.
-
+update-image changes the OpenShift image for future provisioning.
+USAGE
+    printf '%s\n\n' "$IMAGE_UPDATE_IMPACT"
+    cat <<'USAGE'
 --version prefers the newest stable patch, then the newest EC or RC preview
 if no stable image is available. Use --image-set to pin a build or architecture.
 
@@ -68,6 +71,8 @@ it uses the current context when it is a candidate or asks for --context.
 
 create-pool clones a template-based AWS pool in the same namespace. It copies
 the install template on apply and reuses the source AWS and pull-secret references.
+The new pool clears runningCount, so idle standbys hibernate, and keeps the source
+maxSize, which caps the total number of claimed and unclaimed clusters.
 Preview runs the same read-only template checks as apply.
 Install ACM/MCE separately on a claimed cluster if it will serve as an ACM hub.
 
@@ -154,7 +159,7 @@ resolve_image_set() {
 # Each patch tests the pool's uid and current image, so a concurrent edit fails
 # instead of being overwritten.
 # Args: pool names.
-# Globals: reads namespace, image_set and apply.
+# Globals: reads namespace, image_set, apply and IMAGE_UPDATE_IMPACT.
 # Cluster changes: with --apply, sets spec.imageSetRef.name on each pool that
 #   differs. Exits through die on a failed read, preflight or patch.
 update_image() {
@@ -166,13 +171,15 @@ update_image() {
         seen+=("$name")
         pool=$(kube get "$POOL_RESOURCE" "$name" -n "$namespace" -o json)
         jq -e '.metadata.deletionTimestamp == null' <<< "$pool" >/dev/null || die "Pool is being deleted: $name"
-        current=$(jq -er '.spec.imageSetRef.name | select(length > 0)' <<< "$pool")
+        current=$(jq -er '.spec.imageSetRef.name | select(type == "string" and length > 0)' <<< "$pool") \
+            || die "Pool has no image set: $name"
         if [[ "$current" == "$image_set" ]]; then
             log_info "$name already uses $image_set"
             continue
         fi
 
-        uid=$(jq -er '.metadata.uid | select(length > 0)' <<< "$pool")
+        uid=$(jq -er '.metadata.uid | select(type == "string" and length > 0)' <<< "$pool") \
+            || die "Pool has no UID: $name"
         patch=$(jq -nc --arg uid "$uid" --arg current "$current" --arg image "$image_set" '[
             {op: "test", path: "/metadata/uid", value: $uid},
             {op: "test", path: "/spec/imageSetRef/name", value: $current},
@@ -182,6 +189,8 @@ update_image() {
         plans+=("$name" "$patch")
     done
 
+    [[ ${#plans[@]} -gt 0 ]] || return 0
+    log_warn "$IMAGE_UPDATE_IMPACT"
     [[ "$apply" == true ]] || return 0
     local i observed
     for ((i = 0; i < ${#plans[@]}; i += 2)); do
@@ -223,7 +232,7 @@ inspect_install_template() {
         ' 2>/dev/null
 }
 
-# Check that a copy left by an earlier run still matches its source: both
+# Check that a managed copy still matches its source: both
 # Secrets exist and are not being deleted, the copy carries the expected
 # annotation, and its install-config.yaml equals the source's non-empty value.
 # Prints nothing; Secret data stays in the pipe.
@@ -270,18 +279,15 @@ copy_install_template() {
 # apply run the same read-only checks:
 #   - With --install-config-secret, that Secret must exist, must not be being
 #     deleted, and must have the install-config.yaml key.
-#   - Otherwise an unmarked Secret with the target name stops the run. For an
-#     existing pool, a managed copy is accepted as is. In every other case the
-#     source template must have the key, and a pending managed copy must still
-#     match it.
+#   - Otherwise the source template must have the key. A target Secret must
+#     carry the managed annotation and match the source, even for an existing pool.
 # On apply, a missing managed copy is created from the source.
-# Args: $1 source Secret; $2 target Secret; $3 expected annotation value;
-#   $4 true when the new pool already exists.
+# Args: $1 source Secret; $2 target Secret; $3 expected annotation value.
 # Globals: reads namespace, apply and install_config_secret.
 # Cluster changes: with --apply, may create $2 (copy_install_template). Exits
 #   through die when a check fails.
 ensure_install_template() {
-    local source_config="$1" target_config="$2" expected="$3" pool_exists="$4"
+    local source_config="$1" target_config="$2" expected="$3"
     local target_state source_state
     target_state=$(inspect_install_template "$target_config" "$expected") \
         || die "Could not check install-config Secret $target_config. Check Secret read access."
@@ -298,10 +304,6 @@ ensure_install_template() {
 
     [[ "$target_state" != unmarked ]] \
         || die "Install-config Secret $target_config already exists. Use --install-config-secret to reference it explicitly."
-    if [[ "$pool_exists" == true && "$target_state" == managed ]]; then
-        return 0
-    fi
-
     source_state=$(inspect_install_template "$source_config" "$expected") \
         || die "Could not check source install-config Secret $source_config. Check Secret read access."
     case "$source_state" in
@@ -312,7 +314,7 @@ ensure_install_template() {
 
     if [[ "$target_state" == managed ]]; then
         verify_install_template_copy "$source_config" "$target_config" "$expected" \
-            || die "Cannot verify $target_config matches the current source. Check Secret read access and inspect the copy before retrying, or reference an approved template with --install-config-secret."
+            || die "Cannot verify that install-config Secret $target_config matches source Secret $source_config. Check Secret read access and template contents, or select an approved template with --install-config-secret."
         log_info "Reuse existing copy $target_config, which matches the source"
     else
         log_info "Copy install-config Secret $source_config to $target_config"
@@ -324,23 +326,28 @@ ensure_install_template() {
 
 # Preview or create NEW_POOL from SOURCE_POOL in the same namespace. The new spec
 # is the source spec with the requested image, the target install template and
-# size, and no runningCount; labels are copied. An existing pool that already
-# matches is accepted after its template checks, so a rerun after a partial
-# failure is safe.
+# size, and no runningCount. Labels and maxSize are copied. The requested size
+# must fit within maxSize. An existing pool that already matches is accepted
+# after its template checks, so a rerun after a partial failure is safe.
 # Args: $1 source pool; $2 new pool.
 # Globals: reads namespace, image_set, size, apply and install_config_secret.
 # Cluster changes: with --apply, may create the install-config Secret, then
 #   creates the ClusterPool. Exits through die when a check or write fails.
 create_pool() {
     local source_name="$1" target_name="$2"
-    local source_pool source_config target_config source_uid target_pool manifest expected
+    local source_pool source_config target_config source_uid target_pool manifest expected max_size
 
     source_pool=$(kube get "$POOL_RESOURCE" "$source_name" -n "$namespace" -o json)
     jq -e '.metadata.deletionTimestamp == null and .spec.platform.aws != null and .spec.inventory == null' \
         <<< "$source_pool" >/dev/null || die "Source must be an active, template-based AWS ClusterPool: $source_name"
     source_config=$(jq -er '.spec.installConfigSecretTemplateRef.name | select(length > 0)' <<< "$source_pool") \
         || die "Source pool has no install-config template: $source_name"
-    source_uid=$(jq -er '.metadata.uid | select(length > 0)' <<< "$source_pool")
+    source_uid=$(jq -er '.metadata.uid | select(type == "string" and length > 0)' <<< "$source_pool") \
+        || die "Source pool has no UID: $source_name"
+    max_size=$(jq -r '.spec.maxSize // empty' <<< "$source_pool")
+    if [[ -n "$max_size" && "$size" -gt "$max_size" ]]; then
+        die "Requested size $size exceeds maxSize $max_size on source pool $source_name"
+    fi
     target_config="${install_config_secret:-$target_name-install-config}"
     expected="$source_uid/$source_config"
 
@@ -353,6 +360,7 @@ create_pool() {
         }' <<< "$source_pool")
 
     target_pool=$(kube get "$POOL_RESOURCE" "$target_name" -n "$namespace" --ignore-not-found -o json)
+    log_info "$target_name settings: size=$size, runningCount=0 (idle standbys hibernate), maxSize=${max_size:-unlimited} (from $source_name)"
     if [[ -n "$target_pool" ]]; then
         if printf '%s\n%s\n' "$manifest" "$target_pool" | jq -es '
             .[0] as $desired | .[1] as $current |
@@ -360,15 +368,15 @@ create_pool() {
             ($desired.spec | .runningCount //= 0) == ($current.spec | .runningCount //= 0) and
             ($desired.metadata.labels // {} | to_entries | all(.value == $current.metadata.labels[.key]))
         ' >/dev/null; then
-            ensure_install_template "$source_config" "$target_config" "$expected" true
+            ensure_install_template "$source_config" "$target_config" "$expected"
             log_info "$target_name already matches the requested pool specification"
             return 0
         fi
         die "ClusterPool $target_name already exists with a different configuration"
     fi
 
-    ensure_install_template "$source_config" "$target_config" "$expected" false
-    log_info "Create $target_name from $source_name with $image_set and size $size"
+    ensure_install_template "$source_config" "$target_config" "$expected"
+    log_info "Create $target_name from $source_name with $image_set"
     [[ "$apply" == true ]] || return 0
 
     printf '%s\n' "$manifest" | kube create -n "$namespace" -f - -o name \

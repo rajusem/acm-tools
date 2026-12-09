@@ -58,9 +58,11 @@ bin/clusterpool update-image --version 5.0 obsint-sno-2xlarge-5 obsint-sno-4xlar
 bin/clusterpool create-pool --version 5.1 obsint-sno-4xlarge-5 obsint-sno-4xlarge-51
 ```
 
-Both examples preview. Use `--image-set` to pin the exact image set from the preview, then add `--apply` to write. Image updates affect future provisioning, and Hive can replace unclaimed clusters. Existing claims retain their installations. On apply, the tool preflights every patch with server-side dry-run before submitting any updates.
+Both examples preview. Use `--image-set` to pin the exact image set from the preview, then add `--apply` to write. Hive deletes and reprovisions unclaimed clusters over time. Already-claimed clusters keep their installed release. Pending claims can receive an old-release cluster during the rollout. On apply, the tool preflights every patch with server-side dry-run before submitting any updates.
 
-Pool creation needs read access to the relevant install-config Secrets. It copies the source template to `<NEW_POOL>-install-config`, or uses an existing template supplied with `--install-config-secret`. It reuses the source AWS and pull-secret references. The new pool defaults to size `0` and provisions on demand when claimed. Install ACM and MCE separately if the claimed cluster will serve as a hub.
+Pool creation needs read access to the relevant install-config Secrets. It copies the source template to `<NEW_POOL>-install-config`, or uses an existing template supplied with `--install-config-secret`. It reuses the source AWS and pull-secret references. The new pool defaults to size `0` and provisions on demand when claimed. It clears `runningCount`, so idle standbys hibernate, and inherits the source's `maxSize`, which caps the total number of claimed and unclaimed clusters. The requested size must fit within that cap. On rerun, a managed copy must still match the source template. Install ACM and MCE separately if the claimed cluster will serve as a hub.
+
+Run the ClusterPool mock tests with `python3 -B -m unittest discover -s tests -p 'test_clusterpool.py'`. They use Bash, jq, and Python and run without a cluster.
 
 ### install-custom-acm
 

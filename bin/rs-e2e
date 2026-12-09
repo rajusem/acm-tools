@@ -36,6 +36,7 @@
 #   10b  Evaluation interval propagation (MCOA)
 #   10c  Evaluation interval validation/write-back (MCOA)
 #   10d  Evaluation interval defaults/no-backfill (MCOA)
+#   10p  Percentile profiles (explicit opt-in; not selected by --phases 10)
 #   --phases 10 selects 10a-10d; --release 5.1 defaults to 10b-10d.
 #   4 and 10a-10d need yq v4; 10b-10d also need ACM 5.1+ (or --release 5.1).
 #
@@ -87,6 +88,15 @@ IMAGE_OVERRIDE_ONLY=false
 SELECTED_PHASES=""
 AUTO_CONFIRM=false
 SKIP_PERSES_CHECK=false
+PERCENTILE_PROFILES=false
+E2E_PROFILE_NS_SNAPSHOT=""
+E2E_PROFILE_VIRT_SNAPSHOT=""
+E2E_PROFILE_WORKLOAD_SNAPSHOT=""
+E2E_PROFILE_POD_SNAPSHOT=""
+E2E_PROFILE_NS_PENDING=false
+E2E_PROFILE_VIRT_PENDING=false
+E2E_PROFILE_WORKLOAD_PENDING=false
+E2E_PROFILE_POD_PENDING=false
 THANOS_PF_PID=""
 CAPTURED_COO_VERSION=""
 CAPTURED_PERSES_IMAGE=""
@@ -130,6 +140,7 @@ Options:
   --no-metrics-wait      Skip the metrics collection wait (phase 19)
   --build mco|mcoa|both  Build, push, and apply custom images before tests
   --image-override       Apply existing image-override.json (no build)
+  --percentile-profiles  Run profile phase 10p only (unless --phases is supplied)
   --phases PHASES        Run specific phases (comma-separated, ranges OK: 0-3,5,9a)
   --release 2.16|2.17|5.0|5.1  ACM release override (5.1 selects only interval phases by default)
   --skip-perses-check    Skip COO/Perses dashboard verification (incl. the 21b stat-panel check)
@@ -148,6 +159,7 @@ Examples:
   $(basename "$0") --phases 0-3,5,13-16
   $(basename "$0") --release 5.0 --skip-uninstall   # Test 5.0 images on 2.17 cluster
   $(basename "$0") --release 5.1                 # Run interval phases only (10b-10d)
+  $(basename "$0") --percentile-profiles # Requires active MCOA right-sizing
   $(basename "$0") --mode-switch --yes    # Full run, no prompts
 EOF
 }
@@ -160,6 +172,10 @@ EOF
 #   every phase.
 apply_release_phase_defaults() {
     [[ -n "$SELECTED_PHASES" ]] && return   # --phases wins
+    if [[ "$PERCENTILE_PROFILES" == true ]]; then
+        SELECTED_PHASES="10p"
+        return 0
+    fi
     if [[ "$RS_RELEASE" == "5.1" && -z "$RS_MCH_VERSION" ]]; then
         # An explicit --release 5.1 is an opt-in for just the interval tests.
         SELECTED_PHASES="10b,10c,10d"
@@ -204,6 +220,7 @@ parse_args() {
                 [[ -z "$BUILD_TARGET" ]] && { log_error "--build requires mco|mcoa|both"; exit 1; }
                 shift 2 ;;
             --image-override) IMAGE_OVERRIDE_ONLY=true; shift ;;
+            --percentile-profiles) PERCENTILE_PROFILES=true; shift ;;
             --skip-perses-check) SKIP_PERSES_CHECK=true; shift ;;
             --yes|-y)         AUTO_CONFIRM=true; shift ;;
             --phases)
@@ -1573,6 +1590,7 @@ E2E_STOPPED_VM=""
 # exit, on a `set -u` abort, on Ctrl-C and on SIGTERM (not on SIGKILL). The right-sizing
 # restore can wait up to TIMEOUT_E2E_RECONCILE for a recreated ConfigMap; the rest always runs.
 e2e_on_exit() {
+    e2e_profile_restore || log_warn "Profile cleanup failed; restore the original ConfigMap before another run"
     restore_captured_rs_state || true
     if [[ -n "${E2E_STOPPED_VM:-}" ]]; then
         local ctx ns vm
@@ -3811,6 +3829,276 @@ check_rs_interval_rule_groups() {
     return "$errors"
 }
 
+# Resolve expected OpenShift addon clusters from a placement object and cluster/
+# addon Lists. Prints one cluster name per line; rejects unsupported selectors.
+# Targets come from placement, never from already-present PrometheusRules.
+e2e_profile_targets() {
+    local placement="$1" clusters="$2" addons="$3"
+    jq -nr --argjson placement "$placement" --argjson clusters "$clusters" \
+        --argjson addons "$addons" --arg addon "$MCOA_NAME" '
+        def expression($values):
+            . as $expr | ($values | has($expr.key)) as $exists |
+            ($values[$expr.key]) as $value |
+            if .operator == "In" then $exists and ((.values // []) | index($value)) != null
+            elif .operator == "NotIn" then ($exists | not) or ((.values // []) | index($value)) == null
+            elif .operator == "Exists" then $exists
+            elif .operator == "DoesNotExist" then ($exists | not)
+            else error("Unsupported placement selector operator") end;
+        def predicate($cluster):
+            ($cluster.metadata.labels // {}) as $labels |
+            (reduce $cluster.status.clusterClaims[]? as $c ({}; .[$c.name]=$c.value)) as $claims |
+            (.requiredClusterSelector // {}) as $selector |
+            all(($selector.labelSelector.matchLabels // {} | to_entries)[];
+                $labels[.key] == .value) and
+            all($selector.labelSelector.matchExpressions[]?; expression($labels)) and
+            all($selector.claimSelector.matchExpressions[]?; expression($claims));
+        [$addons.items[] | select(.metadata.name == $addon and .metadata.deletionTimestamp == null) |
+            .metadata.namespace] as $enabled |
+        $clusters.items[] | select(.metadata.deletionTimestamp == null) |
+        select(.metadata.name as $name | $enabled | index($name)) |
+        select(if (.metadata.annotations["mcoa-override-vendor"] // "") != "" then
+                   .metadata.annotations["mcoa-override-vendor"] == "OpenShift"
+               else .metadata.labels.vendor == "OpenShift" or
+                    ((.metadata.labels // {}) | has("openshiftVersion")) or
+                    any(.status.clusterClaims[]?; .name == "id.openshift.io") end) |
+        . as $cluster | ($placement.spec.predicates // []) as $predicates |
+        select(($predicates | length) == 0 or any($predicates[]; predicate($cluster))) |
+        .metadata.name
+    '
+}
+
+# Patch only prometheusRuleConfig, testing the captured UID to avoid overwriting
+# a replacement ConfigMap. Args: captured ConfigMap JSON, replacement blob.
+# Returns the API status; no failed submission is interpreted as validation.
+e2e_profile_patch() {
+    local object="$1" blob="$2" cm patch
+    cm=$(jq -er '.metadata.name' <<< "$object") || return 1
+    patch=$(jq -ce --arg blob "$blob" '
+        select(.metadata.uid | type == "string" and length > 0) |
+        [{op:"test",path:"/metadata/uid",value:.metadata.uid},
+         {op:"replace",path:"/data/prometheusRuleConfig",value:$blob}]
+    ' <<< "$object") || return 1
+    kube_retry $KUBE_CLI --context="$HUB_CONTEXT" patch configmap "$cm" -n "$OBS_NAMESPACE" \
+        --type=json -p "$patch" --request-timeout=15s >/dev/null
+}
+
+# Restore pending original blobs after a phase or EXIT. Tries every pending
+# ConfigMap even if one patch fails; clears a pending flag only after success.
+e2e_profile_restore() {
+    local errors=0 kind pending object blob
+    while IFS='|' read -r kind pending; do
+        [[ "$pending" == true ]] || continue
+        case "$kind" in
+            NS) object="$E2E_PROFILE_NS_SNAPSHOT" ;;
+            VIRT) object="$E2E_PROFILE_VIRT_SNAPSHOT" ;;
+            WORKLOAD) object="${E2E_PROFILE_WORKLOAD_SNAPSHOT:-}" ;;
+            POD) object="${E2E_PROFILE_POD_SNAPSHOT:-}" ;;
+            *) log_error "Could not restore the captured $kind profile configuration"; errors=$((errors + 1)); continue ;;
+        esac
+        if blob=$(jq -er '.data.prometheusRuleConfig' <<< "$object") && e2e_profile_patch "$object" "$blob"; then
+            case "$kind" in
+                NS) E2E_PROFILE_NS_PENDING=false ;;
+                VIRT) E2E_PROFILE_VIRT_PENDING=false ;;
+                WORKLOAD) E2E_PROFILE_WORKLOAD_PENDING=false ;;
+                POD) E2E_PROFILE_POD_PENDING=false ;;
+            esac
+        else
+            log_error "Could not restore the captured $kind profile configuration"
+            errors=$((errors + 1))
+        fi
+    done <<EOF
+NS|${E2E_PROFILE_NS_PENDING:-false}
+VIRT|${E2E_PROFILE_VIRT_PENDING:-false}
+WORKLOAD|${E2E_PROFILE_WORKLOAD_PENDING:-false}
+POD|${E2E_PROFILE_POD_PENDING:-false}
+EOF
+    [[ "$errors" -eq 0 ]]
+}
+
+# Select rolling groups for a rule on the expected targets, sorted for exact
+# preservation checks. Args: work List, rule name, newline-separated targets.
+e2e_profile_rolling_snapshot() {
+    jq -cS --arg rule "$2" --arg targets "$3" '
+        ($targets | split("\n")) as $targets |
+        [.items[] | select(.metadata.namespace as $cluster | $targets | index($cluster)) |
+         .metadata.namespace as $cluster | .spec.workload.manifests[]? |
+         select(.kind == "PrometheusRule" and .metadata.name == $rule) |
+         .spec.groups[]? | select(.name | test("-5m\\.rules?$")) |
+         {cluster:$cluster,group:.}] | sort_by(.cluster,.group.name)
+    ' <<< "$1"
+}
+
+# Poll configuration and every expected target. Args: original ConfigMap JSON,
+# expected rule-config JSON, targets, original rolling snapshot (empty to skip).
+# Checks profile write-back, unrelated config/placement preservation, exact
+# profile sets/expressions, and unchanged rolling rules. Returns 0 only on match.
+e2e_profile_state_matches() {
+    local original="$1" expected="$2" targets="$3" rolling="${4:-}" cm rule actual actual_config
+    local summary expected_summary works cluster selected cpu memory percent current_rolling
+    cm=$(jq -er '.metadata.name' <<< "$original") || return 1
+    rule=$(rs_profile_rule_name "$cm") || return 1
+    actual=$($KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
+        -o json --request-timeout=10s) || return 1
+    jq -e --argjson original "$original" '
+        .metadata.uid == $original.metadata.uid and
+        (.data | del(.prometheusRuleConfig)) == ($original.data | del(.prometheusRuleConfig))
+    ' <<< "$actual" >/dev/null || return 1
+    actual_config=$(rs_profile_object_json "$(jq -er '.data.prometheusRuleConfig' <<< "$actual")") || return 1
+    jq -e --argjson expected "$expected" '
+        del(.cpuAggregator,.memoryAggregator) == ($expected | del(.cpuAggregator,.memoryAggregator))
+    ' <<< "$actual_config" >/dev/null || return 1
+    summary=$(rs_profile_config_summary "$actual_config") || return 1
+    expected_summary=$(rs_profile_config_summary "$expected") || return 1
+    jq -e --argjson expected "$expected_summary" '
+        .cpu.valid and .memory.valid and
+        (.cpu.effective | sort) == ($expected.cpu.effective | sort) and
+        (.memory.effective | sort) == ($expected.memory.effective | sort)
+    ' <<< "$summary" >/dev/null || return 1
+    cpu=$(jq -c '.cpu.effective' <<< "$expected_summary")
+    memory=$(jq -c '.memory.effective' <<< "$expected_summary")
+    percent=$(jq -er '(.recommendationPercentage // 110) | if . == 0 then 110 else . end | select(type == "number")' <<< "$expected") || return 1
+    works=$(rs_profile_manifestworks_json) || return 1
+    [[ -n "$targets" ]] || return 1
+    while IFS= read -r cluster; do
+        selected=$(jq -c --arg cluster "$cluster" '.items |= map(select(.metadata.namespace == $cluster))' <<< "$works") || return 1
+        rs_profile_rules_match "$selected" "$rule" "$cpu" "$memory" "$percent" || return 1
+    done <<< "$targets"
+    if [[ -n "$rolling" ]]; then
+        current_rolling=$(e2e_profile_rolling_snapshot "$works" "$rule" "$targets") || return 1
+        [[ "$current_rolling" == "$rolling" ]] || return 1
+    fi
+    return 0
+}
+
+# Submit one profile case and wait for its complete observable result.
+# Args: original object, submitted config, expected config, targets, rolling
+# snapshot, description. Mutates only the captured ConfigMap; failure is explicit.
+e2e_profile_case() {
+    local original="$1" submitted="$2" expected="$3" targets="$4" rolling="$5" description="$6"
+    log_substep "$description"
+    if ! e2e_profile_patch "$original" "$submitted"; then
+        PHASE_FAIL_REASON="Could not submit profile case: $description"
+        return 1
+    fi
+    if ! wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$description" \
+        e2e_profile_state_matches "$original" "$expected" "$targets" "$rolling"; then
+        PHASE_FAIL_REASON="Profile state did not converge: $description"
+        return 1
+    fi
+}
+
+# Exercise one enabled ConfigMap after read-only preflight. Captures cleanup
+# state before mutation; tests independent lists, rejection, removal, aliases,
+# and defaults while preserving placement, headroom, filters and rolling rules.
+e2e_profile_configmap() {
+    local object="$1" clusters="$2" addons="$3" cm blob original placement targets rule works rolling custom bad changed
+    cm=$(jq -er '.metadata.name' <<< "$object") || return 1
+    blob=$(jq -er '.data.prometheusRuleConfig' <<< "$object") || return 1
+    original=$(rs_profile_object_json "$blob") || return 1
+    placement=$(rs_profile_object_json "$(jq -r '.data.placementConfiguration // "{}"' <<< "$object")") || return 1
+    targets=$(e2e_profile_targets "$placement" "$clusters" "$addons") || return 1
+    [[ -n "$targets" ]] || { PHASE_FAIL_REASON="$cm selects no OpenShift addon targets"; return 1; }
+    rule=$(rs_profile_rule_name "$cm") || return 1
+    if ! wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$cm initial profile rendering" \
+        e2e_profile_state_matches "$object" "$original" "$targets"; then
+        PHASE_FAIL_REASON="$cm baseline profiles are missing or inconsistent; a percentile-capable MCOA is required"
+        return 1
+    fi
+    works=$(rs_profile_manifestworks_json) || return 1
+    rolling=$(e2e_profile_rolling_snapshot "$works" "$rule" "$targets") || return 1
+    [[ "$rolling" != '[]' ]] || { PHASE_FAIL_REASON="$cm has no rolling groups to preserve"; return 1; }
+    case "$cm" in
+        rs-namespace-config) E2E_PROFILE_NS_SNAPSHOT="$object"; E2E_PROFILE_NS_PENDING=true ;;
+        rs-virt-config) E2E_PROFILE_VIRT_SNAPSHOT="$object"; E2E_PROFILE_VIRT_PENDING=true ;;
+        rs-workload-config) E2E_PROFILE_WORKLOAD_SNAPSHOT="$object"; E2E_PROFILE_WORKLOAD_PENDING=true ;;
+        rs-pod-config) E2E_PROFILE_POD_SNAPSHOT="$object"; E2E_PROFILE_POD_PENDING=true ;;
+        *) PHASE_FAIL_REASON="$cm is not a supported profile ConfigMap"; return 1 ;;
+    esac
+    custom=$(jq -c --argjson cpu "$RS_PROFILE_CPU_TEST" --argjson memory "$RS_PROFILE_MEMORY_TEST" \
+        '.cpuAggregator=$cpu | .memoryAggregator=$memory' <<< "$original") || return 1
+    e2e_profile_case "$object" "$custom" "$custom" "$targets" "$rolling" "$cm independent CPU/memory profiles" || return 1
+    bad=$(jq -c '.cpuAggregator += ["M80"]' <<< "$custom") || return 1
+    e2e_profile_case "$object" "$bad" "$custom" "$targets" "$rolling" "$cm rejects the whole invalid CPU list" || return 1
+    bad=$(jq -c '.memoryAggregator=["P100"]' <<< "$custom") || return 1
+    e2e_profile_case "$object" "$bad" "$custom" "$targets" "$rolling" "$cm rejects out-of-range memory profiles" || return 1
+    changed=$(jq -c '.cpuAggregator=["P1"] | .memoryAggregator=["P99"]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm removes obsolete profiles and accepts P1/P99" || return 1
+    changed=$(jq -c '.cpuAggregator=["p90","P90","P01"] | .memoryAggregator=["p99"," P95 "]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm canonicalizes and deduplicates rendered profiles" || return 1
+    changed=$(jq -c 'del(.cpuAggregator) | .memoryAggregator=[]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm missing/empty lists render defaults" || return 1
+    e2e_profile_restore || { PHASE_FAIL_REASON="$cm original configuration could not be restored"; return 1; }
+    wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$cm original profile restoration" \
+        e2e_profile_state_matches "$object" "$original" "$targets" "$rolling" || {
+        PHASE_FAIL_REASON="$cm original profiles did not converge after restoration"
+        return 1
+    }
+}
+
+# Opt-in profile phase. Returns 2 when unselected/inapplicable, 1 on failures,
+# and 0 after all enabled ConfigMaps pass and their originals are restored.
+# Requires an already configured MCOA deployment; does not toggle features/modes.
+phase_10p() {
+    if [[ "$PERCENTILE_PROFILES" != true && ",$SELECTED_PHASES," != *",10p,"* ]]; then
+        PHASE_SKIP_REASON="Opt in with --percentile-profiles or --phases 10p"
+        return 2
+    fi
+    if [[ "$DATA_PLANE" == true ]]; then
+        PHASE_SKIP_REASON="Run profile mutations separately from data-plane checks"
+        return 2
+    fi
+    local mco clusters addons objects='[]' object cm feature summary test_config count=0
+    test_config=$(jq -cn --argjson cpu "$RS_PROFILE_CPU_TEST" --argjson memory "$RS_PROFILE_MEMORY_TEST" \
+        '{cpuAggregator:$cpu,memoryAggregator:$memory}') || { PHASE_FAIL_REASON="Profile test lists must be JSON arrays"; return 1; }
+    summary=$(rs_profile_config_summary "$test_config") || return 1
+    if ! jq -e '.cpu.valid and .memory.valid and .cpu.source == "custom" and .memory.source == "custom"' <<< "$summary" >/dev/null; then
+        PHASE_FAIL_REASON="Profile test lists must be nonempty lists of Max OverAll or P1 through P99"
+        return 1
+    fi
+    [[ "$TIMEOUT_RS_PROFILE_PROPAGATION" =~ ^[1-9][0-9]*$ ]] || { PHASE_FAIL_REASON="Profile timeout must be a positive number of seconds"; return 1; }
+    if [[ "$(get_current_mode)" != mcoa ]]; then
+        PHASE_SKIP_REASON="Percentile profiles require active MCOA mode"
+        return 2
+    fi
+    mco=$($KUBE_CLI --context="$HUB_CONTEXT" get mco "$MCO_NAME" -o json --request-timeout=10s) || return 1
+    clusters=$($KUBE_CLI --context="$HUB_CONTEXT" get managedcluster -o json --request-timeout=10s) || return 1
+    addons=$($KUBE_CLI --context="$HUB_CONTEXT" get managedclusteraddon -A -o json --request-timeout=10s) || return 1
+    while IFS= read -r cm; do
+        case "$cm" in
+            rs-namespace-config) feature=namespaceRightSizingRecommendation ;;
+            rs-virt-config) feature=virtualizationRightSizingRecommendation ;;
+            rs-workload-config) feature=workloadRightSizingRecommendation ;;
+            rs-pod-config) feature=podRightSizingRecommendation ;;
+            *) PHASE_FAIL_REASON="$cm is not a supported profile ConfigMap"; return 1 ;;
+        esac
+        if ! jq -e --arg feature "$feature" '.spec.capabilities.platform.analytics[$feature].enabled == true' <<< "$mco" >/dev/null; then
+            log_info "$cm feature is disabled; skipping its profile cases"
+            continue
+        fi
+        object=$($KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" -o json --request-timeout=10s) || return 1
+        summary=$(rs_profile_config_summary "$(jq -er '.data.prometheusRuleConfig' <<< "$object")") || {
+            PHASE_FAIL_REASON="Cannot parse $cm before profile mutations"
+            return 1
+        }
+        jq -e '.cpu.valid and .memory.valid' <<< "$summary" >/dev/null || {
+            PHASE_FAIL_REASON="$cm already contains invalid profiles; resolve them before testing"
+            return 1
+        }
+        objects=$(jq -c --argjson object "$object" '. + [$object]' <<< "$objects") || return 1
+        count=$((count + 1))
+    done < <(rs_profile_configmap_names)
+    [[ "$count" -gt 0 ]] || { PHASE_SKIP_REASON="No right-sizing feature is enabled"; return 2; }
+    while IFS= read -r object; do
+        if ! e2e_profile_configmap "$object" "$clusters" "$addons"; then
+            PHASE_FAIL_REASON="${PHASE_FAIL_REASON:-Profile precondition or API operation failed}"
+            e2e_profile_restore || log_warn "EXIT will retry pending profile restoration"
+            return 1
+        fi
+    done < <(jq -c '.[]' <<< "$objects")
+    PHASE_PASS_NOTE="$count ConfigMap(s): profiles, write-back, expressions, defaults and restoration"
+    return 0
+}
+
 # Phase 10b: evaluation intervals propagate from both RS ConfigMaps to every
 # expected target's rendered rule groups and to the spokes' live Prometheus.
 # Checks every rule group at RS_EVAL_INTERVAL_TEST/RS_EVAL_INTERVAL_1D_TEST and
@@ -5981,6 +6269,10 @@ main() {
     trap e2e_on_exit EXIT   # superset of init_hub_context's trap (also restarts a VM 21b left stopped)
     detect_release
     apply_release_phase_defaults
+    if [[ "$PERCENTILE_PROFILES" == true || ",$SELECTED_PHASES," == *",10p,"* ]]; then
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    fi
 
     echo ""
     log_step "Right-Sizing E2E Validation"
@@ -6030,6 +6322,7 @@ main() {
     run_phase "10b" "Evaluation interval propagation (MCOA)" phase_10b
     run_phase "10c" "Evaluation interval validation/write-back (MCOA)" phase_10c
     run_phase "10d" "Evaluation interval defaults/no-backfill (MCOA)" phase_10d
+    run_phase "10p" "Percentile profiles (MCOA)"      phase_10p
     run_phase "11"  "MCOA -> MCO switch"              phase_11
     run_phase "12"  "Version mismatch"                phase_12
 

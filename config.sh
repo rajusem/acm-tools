@@ -63,6 +63,11 @@ export RS_EVAL_INTERVAL_1D_MAX="${RS_EVAL_INTERVAL_1D_MAX:-6h}"
 export RS_EVAL_INTERVAL_TEST="${RS_EVAL_INTERVAL_TEST:-10m}"
 export RS_EVAL_INTERVAL_1D_TEST="${RS_EVAL_INTERVAL_1D_TEST:-30m}"
 
+# --- Percentile profile E2E (JSON arrays; CPU and memory are independent) ---
+export RS_PROFILE_CPU_TEST="${RS_PROFILE_CPU_TEST:-[\"P90\",\"P95\"]}"
+export RS_PROFILE_MEMORY_TEST="${RS_PROFILE_MEMORY_TEST:-[\"Max OverAll\",\"P99\"]}"
+export TIMEOUT_RS_PROFILE_PROPAGATION="${TIMEOUT_RS_PROFILE_PROPAGATION:-180}"
+
 # --- Data-plane Workloads ---
 export RS_NS_WORKLOAD_NS="${RS_NS_WORKLOAD_NS:-offline-workload}"
 export RS_NS_OVERESTIMATED_NS="${RS_NS_OVERESTIMATED_NS:-rs-test-overestimated}"

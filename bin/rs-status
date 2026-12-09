@@ -25,6 +25,8 @@ usage() {
     echo "  --spoke NAME   Spoke context to check (default: $NAMESPACE_SPOKE_CONTEXT)"
     echo "  --watch        Refresh every 10 seconds (Ctrl+C to stop)"
     echo "  --json         Output as JSON (for scripting)"
+    echo ""
+    echo "In MCOA mode, text and JSON include configured CPU/memory profiles and observed daily-group profiles."
 }
 
 HUB_ONLY=false
@@ -196,6 +198,47 @@ status_print_interval() {
     echo -e "      ${color}${label}=${shown}${suffix}${NC}"
 }
 
+# Fetch profile reports with one shared ManifestWork read and print JSON.
+# Read and parse errors stay explicit objects, never implicit default profiles.
+# Stdout: one JSON object keyed by ConfigMap name. Reads the cluster only.
+status_profile_reports() {
+    local works cm object report result='{}'
+    works=$(rs_profile_manifestworks_json 2>/dev/null) || works=null
+    while IFS= read -r cm; do
+        if object=$($KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
+                -o json --request-timeout=10s 2>/dev/null); then
+            report=$(rs_profile_report "$object" "$works") || \
+                report='{"error":"Cannot parse profile configuration; YAML requires yq v4"}'
+        else
+            report='{"error":"ConfigMap unavailable (missing or read failed)"}'
+        fi
+        result=$(jq -c --arg cm "$cm" --argjson report "$report" '. + {($cm):$report}' <<< "$result") || return 1
+    done < <(rs_profile_configmap_names)
+    printf '%s\n' "$result"
+}
+
+# Render one profile report from status_profile_reports. No cluster mutations.
+# Unknown, invalid, and unavailable rendered data stay visible.
+# Args: ConfigMap name, the JSON object from status_profile_reports.
+# Stdout: one or more text lines.
+status_print_profiles() {
+    jq -r --arg cm "$1" '
+        .[$cm] |
+        if .error then "      Profiles: " + .error
+        else . as $report |
+            (["cpu", "memory"][] | . as $resource | $report[$resource] |
+                "      " + $resource + " profiles: " +
+                (if .valid then (.effective | join(", ")) + " (" + .source + ")"
+                 else "INVALID: " + .error end)),
+            (if .rendered == null then "      Rendered profiles: unavailable"
+             elif (.rendered | length) == 0 then "      Rendered profiles: no daily recommendation groups observed"
+             else .rendered[] | "      " + .cluster + "/" + .group +
+                 ": CPU=" + (.cpu | tojson) + " memory=" + (.memory | tojson) +
+                 (if .matches_config == false then " (DRIFT)" else "" end) end)
+        end
+    ' <<< "$2"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --hub-only) HUB_ONLY=true; shift ;;
@@ -314,9 +357,16 @@ show_status() {
     echo ""
     echo -e "${BOLD}  ConfigMaps (${OBS_NAMESPACE}):${NC}"
     status_load_manifestworks
+    local profile_reports='{}'
+    if [[ "$mcoa_active" == true ]]; then
+        profile_reports=$(status_profile_reports)
+    fi
     for cm in rs-namespace-config rs-virt-config; do
         if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
             echo -e "    ${GREEN}$cm: exists${NC}"
+            if [[ "$mcoa_active" == true ]]; then
+                status_print_profiles "$cm" "$profile_reports"
+            fi
             local cm_json cm_eval cm_eval_1d rendered rendered_1d config_rc=0
             rendered=$(status_rendered_interval "$cm" rolling 2>/dev/null || true)
             rendered_1d=$(status_rendered_interval "$cm" daily 2>/dev/null || true)
@@ -349,6 +399,16 @@ show_status() {
             echo -e "    ${RED}$cm: not found${NC}"
         fi
     done
+    if [[ "$mcoa_active" == true ]]; then
+        for cm in rs-workload-config rs-pod-config; do
+            if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
+                echo -e "    ${GREEN}$cm: exists${NC}"
+                status_print_profiles "$cm" "$profile_reports"
+            else
+                echo -e "    ${RED}$cm: not found${NC}"
+            fi
+        done
+    fi
 
     # ── Mode-specific resources ──
     echo ""
@@ -594,6 +654,10 @@ show_status_json() {
 
     local mode="mco"
     [[ "$mcoa_active" == "true" ]] && mode="mcoa"
+    local profile_reports='null'
+    if [[ "$mcoa_active" == true ]]; then
+        profile_reports=$(status_profile_reports)
+    fi
 
     ns_adc="null"; virt_adc="null"
     if [[ "$mcoa_active" == "true" ]]; then
@@ -623,6 +687,7 @@ show_status_json() {
         --arg virt_adc "${virt_adc:-null}" \
         --argjson ns_config "$ns_config_json" \
         --argjson virt_config "$virt_config_json" \
+        --argjson profiles "$profile_reports" \
         '{
             mode: $mode,
             release: $release,
@@ -638,7 +703,8 @@ show_status_json() {
             rs_config: {
                 namespace: $ns_config,
                 virtualization: $virt_config
-            }
+            },
+            profiles: $profiles
         }'
 }
 
@@ -650,7 +716,11 @@ fi
 
 init_acm_tools
 init_hub_context
-detect_release
+if [[ "$JSON_MODE" == true ]]; then
+    detect_release >&2
+else
+    detect_release
+fi
 
 if [[ "$WATCH_MODE" == "true" ]]; then
     while true; do

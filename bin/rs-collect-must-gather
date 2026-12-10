@@ -44,6 +44,7 @@ usage() {
     echo "  - MCO CR annotations"
     echo "  - Events from observability namespace"
     echo "  - Spoke PrometheusRules and agent logs"
+    echo "  - CPU/memory profile configuration and rendered daily profiles"
 }
 
 # Print a collected JSON artifact without the "# Command:"/"# Collected:"
@@ -187,9 +188,51 @@ analyze_eval_config() {
 # Analyze function — works on collected must-gather directory (no cluster needed)
 # =============================================================================
 
+# Analyze dedicated JSON profile snapshots without accessing a cluster.
+# Updates do_analyze's findings/warnings counters. Missing, malformed and
+# unavailable data are reported explicitly rather than treated as defaults.
+analyze_profile_snapshots() {
+    local dir="$1" works=null cm object report path
+    log_step "Percentile Profiles"
+    path="$dir/hub/resources/rs-profile-manifestworks.json"
+    if [[ -f "$path" ]]; then
+        works=$(jq -ce 'select(.items | type == "array")' "$path" 2>/dev/null) || works=null
+    fi
+    while IFS= read -r cm; do
+        path="$dir/hub/resources/configmap-$cm.json"
+        if [[ ! -s "$path" ]]; then
+            log_warn "$cm profile snapshot unavailable; collect a new bundle or inspect its .stderr file"
+            warnings=$((warnings + 1))
+            continue
+        fi
+        if ! object=$(jq -ce 'select(type == "object")' "$path") || \
+           ! report=$(rs_profile_report "$object" "$works"); then
+            log_error "$cm profile snapshot cannot be parsed (YAML requires Mike Farah yq v4)"
+            findings=$((findings + 1))
+            continue
+        fi
+        log_info "$cm: $(jq -c '{cpu:.cpu,memory:.memory}' <<< "$report")"
+        if ! jq -e '.cpu.valid and .memory.valid' <<< "$report" >/dev/null; then
+            log_error "$cm has invalid profile configuration; inspect the reported list type/name errors"
+            findings=$((findings + 1))
+        fi
+        if jq -e '.rendered == null or (.rendered | length) == 0' <<< "$report" >/dev/null; then
+            log_warn "$cm: rendered daily profiles unavailable or not observed"
+            warnings=$((warnings + 1))
+        else
+            jq -r '.rendered[] | "    " + .cluster + "/" + .group + ": CPU=" + (.cpu|tojson) + " memory=" + (.memory|tojson)' <<< "$report"
+            if jq -e 'any(.rendered[]; .matches_config == false)' <<< "$report" >/dev/null; then
+                log_warn "$cm: rendered profiles differ from the configured/default profile sets"
+                warnings=$((warnings + 1))
+            fi
+        fi
+    done < <(rs_profile_configmap_names)
+}
+
 # Analyze a collected bundle offline: operator health, ADC consistency,
 # mode-specific resources, spoke PrometheusRules, log errors, ConfigMap
-# presence, evaluation intervals (MCOA mode) and events, then a summary.
+# presence, evaluation intervals (MCOA mode), percentile profiles, and events,
+# then a summary.
 # Args: bundle directory.
 # Stdout: the report.
 # Returns: 1 when the directory does not exist; otherwise 0 (findings are
@@ -231,7 +274,7 @@ do_analyze() {
         fi
     else
         log_error "MCO CR not collected — cannot determine mode"
-        ((findings++))
+        ((findings++)) || true
     fi
 
     if [[ "$mode" != "unknown" ]]; then
@@ -266,16 +309,16 @@ do_analyze() {
             mco_restarts=$(echo "$mco_pod_line" | awk '{print $4}')
             if [[ "$mco_status" != "Running" ]]; then
                 log_error "MCO operator pod: $mco_status (not Running)"
-                ((findings++))
+                ((findings++)) || true
             elif [[ "$mco_restarts" -gt 0 ]] 2>/dev/null; then
                 log_warn "MCO operator pod: Running but $mco_restarts restart(s)"
-                ((warnings++))
+                ((warnings++)) || true
             else
                 log_success "MCO operator pod: Running"
             fi
         else
             log_error "MCO operator pod: not found in pods-acm.txt"
-            ((findings++))
+            ((findings++)) || true
         fi
     fi
 
@@ -289,17 +332,17 @@ do_analyze() {
             mcoa_restarts=$(echo "$mcoa_pod_line" | awk '{print $4}')
             if [[ "$mcoa_status" != "Running" ]]; then
                 log_error "MCOA addon manager pod: $mcoa_status (not Running)"
-                ((findings++))
+                ((findings++)) || true
             elif [[ "$mcoa_restarts" -gt 0 ]] 2>/dev/null; then
                 log_warn "MCOA addon manager pod: Running but $mcoa_restarts restart(s)"
-                ((warnings++))
+                ((warnings++)) || true
             else
                 log_success "MCOA addon manager pod: Running"
             fi
         else
             if [[ "$mode" == "mcoa" ]]; then
                 log_error "MCOA addon manager pod: not found (expected in MCOA mode)"
-                ((findings++))
+                ((findings++)) || true
             else
                 log_success "MCOA addon manager pod: not running (correct for MCO mode)"
             fi
@@ -322,10 +365,10 @@ do_analyze() {
             # NS RS
             if [[ "$ns_enabled" == "true" && "$ns_adc" != "enabled" ]]; then
                 log_error "ADC mismatch: namespace RS enabled in MCO CR but ADC='${ns_adc:-not set}' (expected: enabled)"
-                ((findings++))
+                ((findings++)) || true
             elif [[ "$ns_enabled" == "false" && "$ns_adc" == "enabled" ]]; then
                 log_error "ADC mismatch: namespace RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
-                ((findings++))
+                ((findings++)) || true
             else
                 log_success "ADC namespace RS: ${ns_adc:-not set} (consistent)"
             fi
@@ -333,16 +376,16 @@ do_analyze() {
             # Virt RS
             if [[ "$virt_enabled" == "true" && "$virt_adc" != "enabled" ]]; then
                 log_error "ADC mismatch: virtualization RS enabled in MCO CR but ADC='${virt_adc:-not set}' (expected: enabled)"
-                ((findings++))
+                ((findings++)) || true
             elif [[ "$virt_enabled" == "false" && "$virt_adc" == "enabled" ]]; then
                 log_error "ADC mismatch: virtualization RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
-                ((findings++))
+                ((findings++)) || true
             else
                 log_success "ADC virtualization RS: ${virt_adc:-not set} (consistent)"
             fi
         else
             log_warn "AddOnDeploymentConfig not collected or not found"
-            ((warnings++))
+            ((warnings++)) || true
         fi
     fi
 
@@ -366,13 +409,13 @@ do_analyze() {
                 log_success "Policy rs-prom-rules-policy: exists"
             elif [[ "$ns_enabled" == "true" ]]; then
                 log_error "Policy rs-prom-rules-policy: missing (namespace RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
             if [[ -n "$virt_policy" ]]; then
                 log_success "Policy rs-virt-prom-rules-policy: exists"
             elif [[ "$virt_enabled" == "true" ]]; then
                 log_error "Policy rs-virt-prom-rules-policy: missing (virtualization RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
 
@@ -381,12 +424,12 @@ do_analyze() {
         for mw_file in "$dir"/hub/manifests/*.json; do
             [[ -f "$mw_file" ]] || continue
             if grep -q "acm-rs" "$mw_file" 2>/dev/null; then
-                ((mw_count++))
+                ((mw_count++)) || true
             fi
         done
         if [[ "$mw_count" -gt 0 ]]; then
             log_warn "Found $mw_count ManifestWork(s) with RS PrometheusRules in MCO mode (stale MCOA resources?)"
-            ((warnings++))
+            ((warnings++)) || true
         fi
     fi
 
@@ -399,9 +442,9 @@ do_analyze() {
         local mw_total=0
         for mw_file in "$dir"/hub/manifests/*.json; do
             [[ -f "$mw_file" ]] || continue
-            ((mw_total++))
+            ((mw_total++)) || true
             if grep -q "acm-rs" "$mw_file" 2>/dev/null; then
-                ((mw_with_rs++))
+                ((mw_with_rs++)) || true
             fi
         done
         if [[ "$mw_total" -gt 0 ]]; then
@@ -409,11 +452,11 @@ do_analyze() {
                 log_success "ManifestWorks with RS PrometheusRules: $mw_with_rs/$mw_total"
             else
                 log_error "No ManifestWorks contain RS PrometheusRules (RS enabled but not deployed)"
-                ((findings++))
+                ((findings++)) || true
             fi
         else
             log_error "No ManifestWorks collected (MCOA may not be reconciling)"
-            ((findings++))
+            ((findings++)) || true
         fi
 
         # Check for observedGeneration lag
@@ -426,7 +469,7 @@ do_analyze() {
             spoke_name=$(basename "$mw_file" | cut -d_ -f1)
             if [[ "$gen" != "$obs_gen" && "$gen" != "0" ]]; then
                 log_warn "$spoke_name ManifestWork: generation=$gen != observedGeneration=$obs_gen (work agent may be stale)"
-                ((warnings++))
+                ((warnings++)) || true
             fi
         done
 
@@ -435,7 +478,7 @@ do_analyze() {
         if [[ -f "$policies_file" ]]; then
             if grep -q "name: rs-prom-rules-policy\|name: rs-virt-prom-rules-policy" "$policies_file" 2>/dev/null; then
                 log_warn "RS Policies still exist in MCOA mode (should have been cleaned up by MCO)"
-                ((warnings++))
+                ((warnings++)) || true
             fi
         fi
     fi
@@ -457,7 +500,7 @@ do_analyze() {
                 log_success "Namespace PrometheusRule on spoke: exists"
             else
                 log_error "Namespace PrometheusRule on spoke: missing (namespace RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
         if [[ "$virt_enabled" == "true" ]]; then
@@ -465,7 +508,7 @@ do_analyze() {
                 log_success "Virtualization PrometheusRule on spoke: exists"
             else
                 log_error "Virtualization PrometheusRule on spoke: missing (virtualization RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
     fi
@@ -488,7 +531,7 @@ do_analyze() {
             echo "$rs_errors" | tail -5 | while read -r line; do
                 echo -e "    ${RED}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((warnings++))
+            ((warnings++)) || true
         else
             log_success "MCO operator: no right-sizing errors"
         fi
@@ -501,7 +544,7 @@ do_analyze() {
             echo "$panics" | while read -r line; do
                 echo -e "    ${RED}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((findings++))
+            ((findings++)) || true
         fi
     fi
 
@@ -517,7 +560,7 @@ do_analyze() {
             echo "$mcoa_rs_errors" | tail -5 | while read -r line; do
                 echo -e "    ${RED}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((warnings++))
+            ((warnings++)) || true
         else
             log_success "MCOA addon manager: no right-sizing errors"
         fi
@@ -530,7 +573,7 @@ do_analyze() {
             echo "$mcoa_panics" | while read -r line; do
                 echo -e "    ${RED}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((findings++))
+            ((findings++)) || true
         fi
     fi
 
@@ -546,7 +589,7 @@ do_analyze() {
             echo "$work_errors" | while read -r line; do
                 echo -e "    ${YELLOW}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((warnings++))
+            ((warnings++)) || true
         else
             log_success "Spoke work agent: no ManifestWork errors"
         fi
@@ -566,7 +609,7 @@ do_analyze() {
                 log_success "rs-namespace-config: exists"
             else
                 log_error "rs-namespace-config: missing (namespace RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
         if [[ "$virt_enabled" == "true" ]]; then
@@ -574,7 +617,7 @@ do_analyze() {
                 log_success "rs-virt-config: exists"
             else
                 log_error "rs-virt-config: missing (virtualization RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
     fi
@@ -645,10 +688,15 @@ do_analyze() {
             echo "$warning_events" | while read -r line; do
                 echo -e "    ${YELLOW}$(echo "$line" | cut -c1-120)${NC}"
             done
-            ((warnings++))
+            ((warnings++)) || true
         else
             log_success "No warning events in observability namespace"
         fi
+    fi
+
+    if [[ "$mode" == mcoa ]]; then
+        echo ""
+        analyze_profile_snapshots "$dir"
     fi
 
     # =====================================================================
@@ -766,13 +814,17 @@ do_collect() {
         $KUBE_CLI get addondeploymentconfig "$MCOA_NAME" -n "$OBS_NAMESPACE" -o yaml
 
     log_substep "ConfigMaps (right-sizing)"
-    for cm in rs-namespace-config rs-virt-config; do
+    while IFS= read -r cm; do
         collect "hub/resources/configmap-$cm.yaml" \
             $KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o yaml
         collect_json "hub/resources/configmap-$cm.json" \
-            $KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o json || \
+            $KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
+            -o json --request-timeout=10s || \
             log_warn "Could not collect ConfigMap $cm as JSON (see hub/resources/configmap-$cm.json.stderr)"
-    done
+    done < <(rs_profile_configmap_names)
+    collect_json "hub/resources/rs-profile-manifestworks.json" \
+        rs_profile_manifestworks_json || \
+        log_warn "Could not collect rendered profile JSON (see hub/resources/rs-profile-manifestworks.json.stderr)"
 
     log_substep "Policies"
     collect hub/resources/policies.yaml \

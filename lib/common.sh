@@ -470,6 +470,194 @@ rs_eval_interval_check() {
     return 1
 }
 
+# --- Percentile profile helpers ----------------------------------------------
+# cpuAggregator and memoryAggregator are independent lists inside prometheusRuleConfig.
+# Missing, null, and empty lists mean the MCOA defaults. An invalid name rejects the
+# whole list; the effective set is then unknown because only the operator has its
+# last-valid cache.
+
+# Parse one JSON/YAML object from a string argument and print compact JSON.
+# JSON needs only jq. YAML uses rs_have_yq. Null and non-objects are errors.
+# Returns: 0 and the object; 1 on a bad blob or when YAML needs yq v4.
+# Stdout: the compact JSON object. The reason goes to stderr.
+rs_profile_object_json() {
+    local blob="$1" json yaml_json
+    if json=$(printf '%s\n' "$blob" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    if ! rs_have_yq; then
+        log_error "Reading YAML profile configuration requires yq v4 (brew install yq)"
+        return 1
+    fi
+    # Keep this stricter than rs_rule_config_to_json: null and non-objects are errors,
+    # and a failed yq must not be read as an empty object.
+    if yaml_json=$(printf '%s\n' "$blob" | yq -o=json -I=0 '.' 2>/dev/null) && \
+        json=$(printf '%s\n' "$yaml_json" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    log_error "Profile configuration must contain one YAML/JSON object"
+    return 1
+}
+
+# Describe CPU/memory profile lists from a rule-config blob as JSON.
+# Missing/null/empty lists use MCOA defaults; invalid edits have unknown effective
+# values because only the running operator knows its last-valid cache. Returns 1
+# on parsing/dependency failure; invalid lists are reported with valid=false.
+rs_profile_config_summary() {
+    local json
+    json=$(rs_profile_object_json "$1") || return 1
+    jq -c '
+        def canonical:
+            if type != "string" then null
+            else gsub("^\\s+|\\s+$"; "") |
+                if . == "Max OverAll" then .
+                elif test("^[Pp][0-9]{1,2}$") then
+                    .[1:] | tonumber | if . > 0 and . < 100 then "P\(.)" else null end
+                else null end
+            end;
+        def summary:
+            . as $raw |
+            if . == null or . == [] then
+                {configured:$raw, effective:["Max OverAll","P99","P95"], source:"default", valid:true}
+            elif type != "array" then
+                {configured:$raw, effective:null, source:"invalid", valid:false, error:"Expected a list of profile names"}
+            else map(canonical) as $names |
+                if any($names[]; . == null) then
+                    {configured:$raw, effective:null, source:"invalid", valid:false,
+                     error:"Expected Max OverAll or integer P1 through P99; the entire list is rejected"}
+                else {configured:$raw, effective:(reduce $names[] as $p ([];
+                    if index($p) == null then . + [$p] else . end)), source:"custom", valid:true} end
+            end;
+        {cpu:(.cpuAggregator | summary), memory:(.memoryAggregator | summary)}
+    ' <<< "$json"
+}
+
+# Print the right-sizing ConfigMaps that carry prometheusRuleConfig profiles.
+rs_profile_configmap_names() {
+    printf '%s\n' rs-namespace-config rs-virt-config rs-workload-config rs-pod-config
+}
+
+# Map one right-sizing ConfigMap to the PrometheusRule it renders.
+rs_profile_rule_name() {
+    case "$1" in
+        rs-namespace-config) printf '%s\n' acm-rs-namespace-prometheus-rules ;;
+        rs-virt-config) printf '%s\n' acm-rs-virt-prometheus-rules ;;
+        rs-workload-config) printf '%s\n' acm-rs-workload-prometheus-rules ;;
+        rs-pod-config) printf '%s\n' acm-rs-pod-prometheus-rules ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read addon ManifestWorks once; print their metadata and RS PrometheusRules.
+# Restrict snapshots to the rules needed by these diagnostics. Returns nonzero
+# on API/JSON failure; does not change the current context.
+rs_profile_manifestworks_json() {
+    local works
+    works=$($KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -A -o json --request-timeout=15s) || return 1
+    jq -ce --arg pattern "$MCOA_MW_PATTERN" \
+        --argjson rules '["acm-rs-namespace-prometheus-rules","acm-rs-virt-prometheus-rules","acm-rs-workload-prometheus-rules","acm-rs-pod-prometheus-rules"]' '
+        select(.items | type == "array") |
+        {items:[.items[] | select((.metadata.name // "") | contains($pattern)) |
+            {metadata:{name:.metadata.name,namespace:.metadata.namespace},
+             spec:{workload:{manifests:[.spec.workload.manifests[]? |
+                select(.kind == "PrometheusRule" and ((.metadata.name // "") as $name | $rules | index($name)))]}}}]}
+    ' <<< "$works"
+}
+
+# Print recommendation profile labels per cluster/daily group from a work List.
+# Args: ManifestWork List JSON, PrometheusRule name. An empty result means no
+# observed recommendations, not proof that the feature is disabled or healthy.
+rs_profile_rendered_summary() {
+    jq -ce --arg rule "$2" '
+        select(.items | type == "array") |
+        [ .items[] as $work | $work.spec.workload.manifests[]? |
+          select(.kind == "PrometheusRule" and .metadata.name == $rule) |
+          .spec.groups[]? | select(.name | test("-1d\\.rules?$")) |
+          {cluster:$work.metadata.namespace, group:.name,
+           cpu:([.rules[]? | select((.record // "") | endswith(":cpu_recommendation")) | .labels.profile] | unique),
+           memory:([.rules[]? | select((.record // "") | endswith(":memory_recommendation")) | .labels.profile] | unique)} ]
+    ' <<< "$1"
+}
+
+# Combine one ConfigMap JSON object and a work List (or null on read failure).
+# Prints configured/effective and observed profiles; returns 1 for an unreadable
+# ConfigMap. Comparisons cover observed groups only, not placement completeness.
+rs_profile_report() {
+    local cm="$1" works="$2" name blob summary rendered rule
+    name=$(jq -er '.metadata.name' <<< "$cm") || return 1
+    rule=$(rs_profile_rule_name "$name") || return 1
+    blob=$(jq -er '.data.prometheusRuleConfig | select(type == "string" and length > 0)' <<< "$cm") || return 1
+    summary=$(rs_profile_config_summary "$blob") || return 1
+    rendered='null'
+    if [[ "$works" != null ]]; then
+        rendered=$(rs_profile_rendered_summary "$works" "$rule") || return 1
+    fi
+    jq -cn --argjson config "$summary" --argjson rendered "$rendered" '
+        $config + {rendered: (if $rendered == null then null else
+            [$rendered[] | . + {matches_config:
+                (if $config.cpu.valid and $config.memory.valid then
+                    (.cpu == ($config.cpu.effective | sort) and .memory == ($config.memory.effective | sort))
+                 else null end)}] end),
+            rendered_error:(if $rendered == null then "ManifestWorks unavailable" else null end)}
+    '
+}
+
+# Assert every daily group of one rule across a cluster work List. Args: works,
+# rule name, canonical CPU array, canonical memory array, headroom percentage.
+# Namespace and virtualization use namespace plus cluster groups. Workload and
+# pod use one group and include limit records instead of namespace quota records.
+# Returns 1 for missing/duplicate records or any expression mismatch.
+rs_profile_rules_match() {
+    local prefix group_prefix scopes metrics
+    case "$2" in
+        acm-rs-namespace-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["namespace","cluster"]'; metrics='["request","usage","recommendation","request_hard"]' ;;
+        acm-rs-virt-prometheus-rules)
+            prefix="acm_rs_vm"; group_prefix="acm-vm-right-sizing"
+            scopes='["namespace","cluster"]'; metrics='["request","usage","recommendation"]' ;;
+        acm-rs-workload-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["workload"]'; metrics='["request","limit","usage","recommendation"]' ;;
+        acm-rs-pod-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["pod"]'; metrics='["request","limit","usage","recommendation"]' ;;
+        *) return 1 ;;
+    esac
+    jq -e --arg rule "$2" --argjson cpu "$3" --argjson memory "$4" \
+        --argjson percent "$5" --arg prefix "$prefix" --arg group_prefix "$group_prefix" \
+        --argjson scopes "$scopes" --argjson metrics "$metrics" '
+        [ .items[]? | .spec.workload.manifests[]? |
+          select(.kind == "PrometheusRule" and .metadata.name == $rule) | .spec.groups[]? ] as $groups |
+        all($scopes[]; . as $scope |
+            ($group_prefix + "-" + $scope + (if $scope == "cluster" then "-1d.rule" else "-1d.rules" end)) as $name |
+            [$groups[] | select(.name == $name)] as $daily |
+            ($daily | length) == 1 and
+            all(["cpu", "memory"][]; . as $resource |
+                (if $resource == "cpu" then $cpu else $memory end) as $profiles |
+                all($metrics[];
+                    ($prefix + ":" + $scope + ":" + $resource + "_" + .) as $record |
+                    [$daily[0].rules[]? | select(.record == $record)] as $records |
+                    ($records | map(.labels.profile) | sort) == ($profiles | sort) and
+                    all($records[];
+                        .labels.profile as $profile |
+                        (if $record | endswith("_recommendation") then
+                            $prefix + ":" + $scope + ":" + $resource + "_usage:5m"
+                         else $record + ":5m" end) as $input |
+                        (if $profile == "Max OverAll" then "max_over_time(" + $input + "[1d])"
+                         else "quantile_over_time(" + (($profile[1:] | tonumber) / 100 | tostring) + ", " + $input + "[1d])" end) as $aggregation |
+                        ((.expr // "") | startswith($aggregation)) and
+                        (if $record | endswith("_recommendation") then
+                            ((.expr // "") | contains("* (" + ($percent | tostring) + "/100)")) else true end)
+                    )
+                )
+            )
+        )
+    ' <<< "$1" >/dev/null
+}
+
 release_is_50()  { [[ "$RS_RELEASE" == "5.0"  ]]; }
 release_is_217() { [[ "$RS_RELEASE" == "2.17" ]]; }
 release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }

@@ -49,6 +49,21 @@ export VM_SPOKE_CONTEXT="vm-spoke"               # default: hub (if no separate 
 
 ## Tools
 
+### clusterpool
+
+Preview or change the OpenShift release image for Hive ClusterPools, or create an AWS pool from a template in the same namespace. The command defaults to Collective and `obs-int-analytics`. Override the target with `--server`, `--context`, or `--namespace`, or set `CLUSTERPOOL_SERVER` and `CLUSTERPOOL_NAMESPACE` in the environment or `config.sh`.
+
+```bash
+bin/clusterpool update-image --version 5.0 obsint-sno-2xlarge-5 obsint-sno-4xlarge-5
+bin/clusterpool create-pool --version 5.1 obsint-sno-4xlarge-5 obsint-sno-4xlarge-51
+```
+
+Both examples preview. Use `--image-set` to pin the exact image set from the preview, then add `--apply` to write. Hive deletes and reprovisions unclaimed clusters over time. Already-claimed clusters keep their installed release. Pending claims can receive an old-release cluster during the rollout. On apply, the tool preflights every patch with server-side dry-run before submitting any updates.
+
+Pool creation needs read access to the relevant install-config Secrets. It copies the source template to `<NEW_POOL>-install-config`, or uses an existing template supplied with `--install-config-secret`. It reuses the source AWS and pull-secret references. The new pool defaults to size `0` and provisions on demand when claimed. It clears `runningCount`, so idle standbys hibernate, and inherits the source's `maxSize`, which caps the total number of claimed and unclaimed clusters. The requested size must fit within that cap. On rerun, a managed copy must still match the source template. Install ACM and MCE separately if the claimed cluster will serve as a hub.
+
+Run the ClusterPool mock tests with `python3 -B -m unittest discover -s tests -p 'test_clusterpool.py'`. They use Bash, jq, and Python and run without a cluster.
+
 ### install-custom-acm
 
 Install or manage ACM on a hub cluster via OLM. Supports merging quay.io pull secrets and applying custom CatalogSources for pre-release builds.

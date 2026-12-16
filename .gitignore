@@ -27,5 +27,8 @@ Thumbs.db
 # Logs
 *.log
 
+# Offline Python regression tests
+__pycache__/
+
 # Local MCP server config
 .mcp.json

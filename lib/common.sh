@@ -477,24 +477,42 @@ rs_eval_interval_check() {
 # last-valid cache.
 
 # Parse one JSON/YAML object from a string argument and print compact JSON.
-# JSON needs only jq. YAML uses rs_have_yq. Null and non-objects are errors.
+# A blank or comment-only blob is {} (the same defaults as rs_rule_config_to_json).
+# JSON null and other non-objects stay errors. JSON needs only jq. YAML uses rs_have_yq.
+# Args: blob.
+# Stdout: the compact JSON object.
 # Returns: 0 and the object; 1 on a bad blob or when YAML needs yq v4.
-# Stdout: the compact JSON object. The reason goes to stderr.
+#   The reason goes to stderr.
 rs_profile_object_json() {
-    local blob="$1" json yaml_json
+    local blob="$1" json yaml_json=""
+    if [[ -z "${blob//[[:space:]]/}" ]]; then
+        printf '{}\n'
+        return 0
+    fi
     if json=$(printf '%s\n' "$blob" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
         printf '%s\n' "$json"
         return 0
+    fi
+    # A JSON null is not a comment-only YAML blob. jq -e exits 1 when its
+    # last output is null, so test the type instead of selecting the value.
+    if printf '%s\n' "$blob" | jq -e 'type == "null"' >/dev/null 2>&1; then
+        log_error "Profile configuration must contain one YAML/JSON object"
+        return 1
     fi
     if ! rs_have_yq; then
         log_error "Reading YAML profile configuration requires yq v4 (brew install yq)"
         return 1
     fi
-    # Keep this stricter than rs_rule_config_to_json: null and non-objects are errors,
-    # and a failed yq must not be read as an empty object.
     if yaml_json=$(printf '%s\n' "$blob" | yq -o=json -I=0 '.' 2>/dev/null) && \
         json=$(printf '%s\n' "$yaml_json" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
         printf '%s\n' "$json"
+        return 0
+    fi
+    # yq emits null for a comment-only document. Keep that as {} and leave every
+    # other non-object as an error, so a failed yq is not read as an empty object.
+    if [[ -n "$yaml_json" ]] && printf '%s\n' "$yaml_json" | jq -e 'type == "null"' >/dev/null 2>&1 && \
+        ! printf '%s\n' "$blob" | grep -v '^[[:space:]]*#' | grep '[^[:space:]]' >/dev/null; then
+        printf '{}\n'
         return 0
     fi
     log_error "Profile configuration must contain one YAML/JSON object"
@@ -535,11 +553,16 @@ rs_profile_config_summary() {
 }
 
 # Print the right-sizing ConfigMaps that carry prometheusRuleConfig profiles.
+# Stdout: one ConfigMap name per line.
+# Returns: 0.
 rs_profile_configmap_names() {
     printf '%s\n' rs-namespace-config rs-virt-config rs-workload-config rs-pod-config
 }
 
 # Map one right-sizing ConfigMap to the PrometheusRule it renders.
+# Args: ConfigMap name.
+# Stdout: the PrometheusRule name.
+# Returns: 0 printed; 1 the name is not a profile ConfigMap.
 rs_profile_rule_name() {
     case "$1" in
         rs-namespace-config) printf '%s\n' acm-rs-namespace-prometheus-rules ;;
@@ -550,25 +573,73 @@ rs_profile_rule_name() {
     esac
 }
 
+# Map one profile ConfigMap to the MCO analytics feature that owns it.
+# Args: ConfigMap name.
+# Stdout: the feature field name under spec.capabilities.platform.analytics.
+# Returns: 0 printed; 1 the name is not a profile ConfigMap.
+rs_profile_feature_name() {
+    case "$1" in
+        rs-namespace-config) printf '%s\n' namespaceRightSizingRecommendation ;;
+        rs-virt-config) printf '%s\n' virtualizationRightSizingRecommendation ;;
+        rs-workload-config) printf '%s\n' workloadRightSizingRecommendation ;;
+        rs-pod-config) printf '%s\n' podRightSizingRecommendation ;;
+        *) return 1 ;;
+    esac
+}
+
+# Classify one profile feature on an MCO object.
+# A missing field means the release does not have that feature. enabled:false
+# means the feature exists and is off. Stock ACM 5.0 has no workload or pod field.
+# Args: MCO JSON, ConfigMap name.
+# Stdout: enabled, disabled, or absent.
+# Returns: 0.
+rs_profile_feature_state() {
+    local feature
+    feature=$(rs_profile_feature_name "$2") || { printf '%s\n' absent; return 0; }
+    jq -r --arg feature "$feature" '
+        .spec.capabilities.platform.analytics[$feature] as $value |
+        if $value == null then "absent"
+        elif $value.enabled == true then "enabled"
+        else "disabled" end
+    ' <<< "$1"
+}
+
 # Read addon ManifestWorks once; print their metadata and RS PrometheusRules.
-# Restrict snapshots to the rules needed by these diagnostics. Returns nonzero
-# on API/JSON failure; does not change the current context.
+# Rule names come from rs_profile_configmap_names and rs_profile_rule_name.
+# Retries a transient API error the way mcoa_rs_snapshot_retry does.
+# Args: none.
+# Stdout: a ManifestWork List containing only the profile PrometheusRules.
+# Returns: 0 printed; 1 every attempt failed. Does not change the current context.
 rs_profile_manifestworks_json() {
-    local works
-    works=$($KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -A -o json --request-timeout=15s) || return 1
-    jq -ce --arg pattern "$MCOA_MW_PATTERN" \
-        --argjson rules '["acm-rs-namespace-prometheus-rules","acm-rs-virt-prometheus-rules","acm-rs-workload-prometheus-rules","acm-rs-pod-prometheus-rules"]' '
-        select(.items | type == "array") |
-        {items:[.items[] | select((.metadata.name // "") | contains($pattern)) |
-            {metadata:{name:.metadata.name,namespace:.metadata.namespace},
-             spec:{workload:{manifests:[.spec.workload.manifests[]? |
-                select(.kind == "PrometheusRule" and ((.metadata.name // "") as $name | $rules | index($name)))]}}}]}
-    ' <<< "$works"
+    local attempt=1 works rules='[]' cm rule filtered
+    while IFS= read -r cm; do
+        rule=$(rs_profile_rule_name "$cm") || return 1
+        rules=$(jq -c --arg rule "$rule" '. + [$rule]' <<< "$rules") || return 1
+    done < <(rs_profile_configmap_names)
+    while true; do
+        if works=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -A -o json --request-timeout=15s); then
+            if filtered=$(jq -ce --arg pattern "$MCOA_MW_PATTERN" --argjson rules "$rules" '
+                select(.items | type == "array") |
+                {items:[.items[] | select((.metadata.name // "") | contains($pattern)) |
+                    {metadata:{name:.metadata.name,namespace:.metadata.namespace},
+                     spec:{workload:{manifests:[.spec.workload.manifests[]? |
+                        select(.kind == "PrometheusRule" and ((.metadata.name // "") as $name | $rules | index($name)))]}}}]}
+            ' <<< "$works"); then
+                printf '%s\n' "$filtered"
+                return 0
+            fi
+        fi
+        [[ "$attempt" -ge 3 ]] && return 1
+        sleep 10
+        attempt=$((attempt + 1))
+    done
 }
 
 # Print recommendation profile labels per cluster/daily group from a work List.
-# Args: ManifestWork List JSON, PrometheusRule name. An empty result means no
-# observed recommendations, not proof that the feature is disabled or healthy.
+# Args: ManifestWork List JSON, PrometheusRule name.
+# Stdout: a JSON array. An empty array means no observed recommendations, not
+#   proof that the feature is disabled or healthy.
+# Returns: 0 printed; 1 the work List is not JSON.
 rs_profile_rendered_summary() {
     jq -ce --arg rule "$2" '
         select(.items | type == "array") |
@@ -582,18 +653,50 @@ rs_profile_rendered_summary() {
 }
 
 # Combine one ConfigMap JSON object and a work List (or null on read failure).
-# Prints configured/effective and observed profiles; returns 1 for an unreadable
-# ConfigMap. Comparisons cover observed groups only, not placement completeness.
+# ACM 2.16 and 2.17 render only Max OverAll, so those releases report that fixed
+# set and leave matches_config null instead of calling the 5.x default a drift.
+# Args: ConfigMap JSON, ManifestWork List JSON or null.
+# Stdout: the report. A parse failure is {"error":"<reason>"} with no color codes.
+# Returns: 0 for a profile report; 1 for an unreadable ConfigMap.
+#   Comparisons cover observed groups only, not placement completeness.
 rs_profile_report() {
-    local cm="$1" works="$2" name blob summary rendered rule
-    name=$(jq -er '.metadata.name' <<< "$cm") || return 1
-    rule=$(rs_profile_rule_name "$name") || return 1
-    blob=$(jq -er '.data.prometheusRuleConfig | select(type == "string" and length > 0)' <<< "$cm") || return 1
-    summary=$(rs_profile_config_summary "$blob") || return 1
+    local cm="$1" works="$2" name blob summary rendered rule errfile reason
+    name=$(jq -er '.metadata.name' <<< "$cm") || {
+        printf '%s\n' '{"error":"ConfigMap JSON has no metadata.name"}'
+        return 1
+    }
+    rule=$(rs_profile_rule_name "$name") || {
+        printf '%s\n' '{"error":"ConfigMap is not a right-sizing profile ConfigMap"}'
+        return 1
+    }
     rendered='null'
     if [[ "$works" != null ]]; then
-        rendered=$(rs_profile_rendered_summary "$works" "$rule") || return 1
+        rendered=$(rs_profile_rendered_summary "$works" "$rule") || rendered='null'
     fi
+    if release_is_216 || release_is_217; then
+        jq -cn --arg release "$RS_RELEASE" --argjson rendered "$rendered" '
+            def fixed: {configured:null, effective:["Max OverAll"], source:"fixed", valid:true};
+            {cpu:fixed, memory:fixed,
+             note:("ACM " + $release + " renders only Max OverAll; percentile lists are not configurable"),
+             rendered:(if $rendered == null then null else
+                [$rendered[] | . + {matches_config:null}] end),
+             rendered_error:(if $rendered == null then "ManifestWorks unavailable" else null end)}
+        '
+        return 0
+    fi
+    if ! jq -e '.data.prometheusRuleConfig | type == "string"' <<< "$cm" >/dev/null; then
+        printf '%s\n' '{"error":"prometheusRuleConfig is missing or not a string"}'
+        return 1
+    fi
+    blob=$(jq -r '.data.prometheusRuleConfig' <<< "$cm")
+    errfile=$(mktemp)
+    if ! summary=$(rs_profile_config_summary "$blob" 2>"$errfile"); then
+        reason=$(sed $'s/\033\\[[0-9;]*m//g' "$errfile" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        rm -f "$errfile"
+        jq -nc --arg error "${reason:-Profile configuration could not be parsed}" '{error:$error}'
+        return 1
+    fi
+    rm -f "$errfile"
     jq -cn --argjson config "$summary" --argjson rendered "$rendered" '
         $config + {rendered: (if $rendered == null then null else
             [$rendered[] | . + {matches_config:
@@ -604,11 +707,13 @@ rs_profile_report() {
     '
 }
 
-# Assert every daily group of one rule across a cluster work List. Args: works,
-# rule name, canonical CPU array, canonical memory array, headroom percentage.
-# Namespace and virtualization use namespace plus cluster groups. Workload and
-# pod use one group and include limit records instead of namespace quota records.
-# Returns 1 for missing/duplicate records or any expression mismatch.
+# Assert every daily group of one rule across a cluster work List.
+# Args: works, rule name, canonical CPU array, canonical memory array, headroom percentage.
+# Namespace uses namespace plus cluster groups and includes request_hard.
+# Virtualization uses those two groups with request, usage and recommendation.
+# Workload and pod use one group and include limit records.
+# Stdout: none.
+# Returns: 0 every expected record matches; 1 a group, record, quantile or headroom differs.
 rs_profile_rules_match() {
     local prefix group_prefix scopes metrics
     case "$2" in

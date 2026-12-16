@@ -462,7 +462,7 @@ End-to-end validation of right-sizing resource lifecycle across MCO and MCOA mod
 
 ```bash
 bin/rs-e2e                                   # Phases 0-4a, 13-14 (core tests)
-bin/rs-e2e --mode-switch                     # All phases 0-16 (includes MCOA mode switching)
+bin/rs-e2e --mode-switch                     # Mode-switch phases (10p stays opt-in)
 bin/rs-e2e --skip-uninstall                  # Phases 0-4a only (no MCO deletion)
 bin/rs-e2e --skip-uninstall --data-plane     # Control-plane + data-plane validation
 bin/rs-e2e --mode-switch --data-plane --yes  # All phases + data-plane, auto-confirm
@@ -497,7 +497,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 4 | ConfigMap propagation (MCO) | Modifies `rs-namespace-config` ConfigMap (recommendationPercentage 110→120), verifies Policy updates with new value, then reverts. Tests MCO's ConfigMap→Policy pipeline. |
 | 4a | ConfigMap coexistence (MCO+MCOA) | Enables incident detection to trigger MCOA deployment while RS stays in MCO mode. Verifies RS ConfigMaps survive, no ManifestWork PrometheusRules or Perses dashboards created, and ADC `rightSizingDelegated=false`. Tests delegation signal. |
 
-**Group 2: MCOA-mode tests** (phases 5–12 require `--mode-switch` when selected; the 5.x default set also includes the interval checks)
+**Group 2: MCOA-mode tests** (phases 5–12 except 10p require `--mode-switch` when selected; 10p is opt-in. The 5.x default set also includes the interval checks)
 
 | Phase | Test | What it validates |
 |-------|------|-------------------|
@@ -545,7 +545,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 21b | Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623) | Checks that the hub Thanos query path returns data, waits until the hub counts `fedora-vm-2` as running, stops it, and verifies it is excluded from the running-VM-filtered stat/table queries. In MCOA mode it also reads the deployed `acm-rightsizing-openshift-virtualization` PersesDashboard: all 4 stat panels must be pinned with `@ end()`, the query path must keep `@ end()` fixed over a 1-week range, and the CPU/Memory overestimation stat queries — run as range queries, the way Perses runs stat panels — must count the stopped VM nowhere, while the pre-fix query (no `@ end()`) still shows its stale value. The VM is restarted on exit, including after Ctrl-C. Skipped with `--skip-vm`; the Perses part is skipped in MCO mode and with `--skip-perses-check`. See [TROUBLESHOOTING](docs/TROUBLESHOOTING.md#phase-21b-perses-stat-panel-check-mcoa-620621623). |
 | 22 | Data-plane cleanup | Deletes workload namespaces from spoke clusters. Robust to unreachable spokes. |
 
-Phases 5-12, 15-16 require `--mode-switch`. Phases 10b-10d run only when the detected ACM version is >= 5.1 or the operator explicitly opts in with `--release 5.1`; custom image overrides alone do not bypass the release gate. The explicit 5.1 override defaults to only phases 10b-10d. Phases 4 and 10a-10d need `yq` v4 and fail before any cluster change without it. Phases 10b-10d run in MCOA mode only and skip with `--data-plane` because interval changes perturb the data-plane's settling profiles. Phase 10p is opt-in (`--percentile-profiles` or `--phases 10p`), does not require `--mode-switch`, is not selected by an ordinary run or `--phases 10`, and skips with `--data-plane`. It needs an existing MCOA deployment and does not install MCO or switch modes. See [PERCENTILE-PROFILES.md](docs/PERCENTILE-PROFILES.md). Phases 17-22 require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases auto-install MCO if not present and switch to the required mode before running.
+Phases 5-12, 15-16 require `--mode-switch`. Phases 10b-10d run only when the detected ACM version is >= 5.1 or the operator explicitly opts in with `--release 5.1`; custom image overrides alone do not bypass the release gate. The explicit 5.1 override defaults to only phases 10b-10d. Phases 4, 10a-10d and 10p need `yq` v4 and fail before any cluster change without it. Phases 10b-10d run in MCOA mode only and skip with `--data-plane` because interval changes perturb the data-plane's settling profiles. Phase 10p is opt-in (`--percentile-profiles` or `--phases 10p`), does not require `--mode-switch`, is not selected by an ordinary run or `--phases 10`, and cannot be combined with `--data-plane`. It needs an existing MCOA deployment on ACM 5.0 or newer and does not install MCO or switch modes. See [PERCENTILE-PROFILES.md](docs/PERCENTILE-PROFILES.md). Phases 17-22 require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases except 10p auto-install MCO if not present and switch to the required mode before running.
 
 #### Configurable MCOA evaluation intervals
 
@@ -596,7 +596,7 @@ Collects MCO/MCOA operator logs, resource states (MCO CR, CMA, ADC, ConfigMaps, 
 Offline profile checks:
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_percentile_profiles.py' -v
+python3 -B -m unittest discover -s tests -p 'test_percentile_profiles.py' -v
 ```
 
 ### cluster-diagnose

@@ -15,7 +15,7 @@ data:
 
 Keep existing namespace/label filters and other configuration fields when editing
 these lists. JSON and YAML representations are supported. YAML reads require
-Mike Farah yq v4; an unavailable or incompatible parser is reported as an error,
+yq v4; an unavailable or incompatible parser is reported as an error,
 not as absent configuration. JSON-only reads do not require yq.
 
 The supported names follow the MCOA implementation:
@@ -61,10 +61,13 @@ TIMEOUT_RS_PROFILE_PROPAGATION=240 \
 bin/rs-e2e --phases 10p
 ```
 
-When testing current MCO/MCOA images on an ACM 2.17 hub, pass `--release 5.0`
-to `rs-status` and `rs-e2e` to select MCOA-only behavior. Automatic release
-detection reads the installed MCH version, not the custom operator image.
-This flag does not update the cluster's API schema or dependent images.
+ACM 2.16 and 2.17 render only `Max OverAll`. Status and must-gather report that
+fixed set and do not call the 5.x default list drift. Phase `10p` skips on those
+releases. When testing current MCO/MCOA images on an ACM 2.17 hub, pass
+`--release 5.0` to `rs-status` and `rs-e2e` to select MCOA-only behavior.
+Automatic release detection reads the installed MCH version, not the custom
+operator image. This flag does not update the cluster's API schema or dependent
+images.
 
 The phase operates on enabled namespace, virtualization, workload, and pod features
 in an existing MCOA deployment. Disabled features are reported and skipped. No
@@ -73,8 +76,9 @@ produces FAIL. Expected targets are OpenShift ManagedClusters with the observabi
 addon and matching label/claim predicates. Each ConfigMap may select different
 clusters, and a rule missing from an expected target fails the check.
 
-Namespace and virtualization checks cover both namespace-level and cluster-level
-daily groups, including request, usage, recommendation, and namespace quota records.
+Namespace checks cover namespace-level and cluster-level daily groups, including
+request, usage, recommendation, and namespace quota (`request_hard`) records.
+Virtualization checks cover those two groups with request, usage and recommendation.
 Workload and pod checks cover one daily group each (`acm-right-sizing-workload-1d.rules`
 and `acm-right-sizing-pod-1d.rules`) with request, limit, usage, and recommendation
 records. The checks verify the exact profile sets, quantile fractions, recommendation

@@ -13,162 +13,8 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULTS = ["Max OverAll", "P99", "P95"]
-
-
-def canonical(names):
-    """Resolve fixture profiles independently of the Bash implementation."""
-    if names is None or names == []:
-        return DEFAULTS[:]
-    if not isinstance(names, list):
-        raise ValueError("not a list")
-    result = []
-    for name in names:
-        if not isinstance(name, str):
-            raise ValueError("not a string")
-        name = name.strip()
-        if name != "Max OverAll":
-            if not re.fullmatch(r"[Pp][0-9]{1,2}", name) or not 1 <= int(name[1:]) <= 99:
-                raise ValueError("invalid profile")
-            name = f"P{int(name[1:])}"
-        if name not in result:
-            result.append(name)
-    return result
-
-
-def rule(kind, config):
-    """Build namespace, VM, workload, or pod fixtures with independent resource lists."""
-    if kind == "virt":
-        prefix, group_prefix, scopes, metrics, rolling = (
-            "acm_rs_vm", "acm-vm-right-sizing", ("namespace", "cluster"),
-            ["request", "usage", "recommendation"], "rule")
-    elif kind == "namespace":
-        prefix, group_prefix, scopes, metrics, rolling = (
-            "acm_rs", "acm-right-sizing", ("namespace", "cluster"),
-            ["request", "usage", "recommendation", "request_hard"], "rule")
-    elif kind in ("workload", "pod"):
-        prefix, group_prefix, scopes, metrics, rolling = (
-            "acm_rs", "acm-right-sizing", (kind,),
-            ["request", "limit", "usage", "recommendation"], "rules")
-    else:
-        raise ValueError(kind)
-    groups = []
-    for scope in scopes:
-        groups.append({"name": f"{group_prefix}-{scope}-5m.{rolling}", "interval": "10m",
-                       "rules": [{"record": f"{prefix}:{scope}:cpu_usage:5m", "expr": "unchanged_input"}]})
-        records = []
-        for resource in ("cpu", "memory"):
-            for profile in canonical(config.get(resource + "Aggregator")):
-                for metric in metrics:
-                    record = f"{prefix}:{scope}:{resource}_{metric}"
-                    source = f"{prefix}:{scope}:{resource}_usage:5m" if metric == "recommendation" else record + ":5m"
-                    expr = f"max_over_time({source}[1d])" if profile == "Max OverAll" else f"quantile_over_time({int(profile[1:]) / 100:g}, {source}[1d])"
-                    if metric == "recommendation":
-                        expr += f" * ({config.get('recommendationPercentage') or 110}/100)"
-                    records.append({"record": record, "expr": expr, "labels": {"profile": profile, "aggregation": "1d"}})
-        suffix = "rule" if scope == "cluster" else "rules"
-        groups.append({"name": f"{group_prefix}-{scope}-1d.{suffix}", "interval": "15m", "rules": records})
-    return {"kind": "PrometheusRule", "metadata": {"name": f"acm-rs-{kind}-prometheus-rules"}, "spec": {"groups": groups}}
-
-
-def fixture_state():
-    """Create separate placements for each right-sizing ConfigMap plus an unrelated cluster."""
-    cms = {}
-    for kind in ("namespace", "virt", "workload", "pod"):
-        config = {"recommendationPercentage": 137, "cpuAggregator": DEFAULTS[:], "memoryAggregator": DEFAULTS[:],
-                  "namespaceFilterCriteria": {"exclusionCriteria": ["openshift.*"]}, "evaluationInterval": "10m"}
-        name = f"rs-{kind}-config"
-        placement = {"spec": {"predicates": [{"requiredClusterSelector": {"labelSelector": {"matchLabels": {"target": kind}}}}]}}
-        cms[name] = {"kind": "ConfigMap", "metadata": {"name": name, "uid": "uid-" + kind}, "data": {
-            "prometheusRuleConfig": json.dumps(config), "placementConfiguration": json.dumps(placement), "unrelated": "preserve me"}}
-    return {"cms": cms, "original": copy.deepcopy(cms), "history": [], "mode": "normal"}
-
-
-def fixture_works(state):
-    """Render only the expected rule per spoke; optionally simulate stale rendering."""
-    cms = state["original"] if state["mode"] == "stale_after_patch" else state["cms"]
-    items = []
-    for kind in ("namespace", "virt", "workload", "pod", "unrelated"):
-        manifests = [] if kind == "unrelated" else [rule(kind, json.loads(cms[f"rs-{kind}-config"]["data"]["prometheusRuleConfig"]))]
-        items.append({"metadata": {"name": "addon-multicluster-observability-addon-deploy-0", "namespace": kind + "-spoke"},
-                      "spec": {"workload": {"manifests": manifests}}})
-    return {"items": items}
-
-
-def mock_cli():
-    """Handle a synthetic oc invocation; never invoke a real cluster client."""
-    path = Path(os.environ["PROFILE_TEST_STATE"])
-    state = json.loads(path.read_text())
-    args = [a for a in sys.argv[2:] if not a.startswith(("--context=", "--request-timeout="))]
-    output = args[args.index("-o") + 1] if "-o" in args else ""
-
-    def emit(value):
-        """Write CLI fixture output using the requested serialization."""
-        print(value if isinstance(value, str) else json.dumps(value))
-
-    if args[:2] == ["config", "current-context"]:
-        emit("original-context")
-    elif args[:2] == ["config", "use-context"]:
-        state["last_context"] = args[2]
-        path.write_text(json.dumps(state))
-    elif args[:1] == ["cluster-info"]:
-        emit("Kubernetes control plane is running at https://fixture.invalid")
-    elif args[:2] == ["get", "mch"]:
-        emit("open-cluster-management" if "metadata.namespace" in output else "5.0.0")
-    elif args[:2] == ["get", "mco"]:
-        value = {"spec": {"capabilities": {"platform": {"analytics": {
-            "namespaceRightSizingRecommendation": {"enabled": True},
-            "virtualizationRightSizingRecommendation": {"enabled": True},
-            "workloadRightSizingRecommendation": {"enabled": True},
-            "podRightSizingRecommendation": {"enabled": True}}}}}}
-        emit(value if output == "json" else "true")
-    elif args[:2] == ["get", "managedcluster"]:
-        if output == "json":
-            emit({"items": [{"metadata": {"name": kind + "-spoke", "labels": {"vendor": "OpenShift", "target": kind}}}
-                            for kind in ("namespace", "virt", "workload", "pod", "unrelated")]})
-        else:
-            emit("namespace-spoke virt-spoke workload-spoke pod-spoke unrelated-spoke")
-    elif args[:2] == ["get", "managedclusteraddon"]:
-        emit({"items": [{"metadata": {"name": "multicluster-observability-addon", "namespace": kind + "-spoke"}}
-                        for kind in ("namespace", "virt", "workload", "pod", "unrelated")]})
-    elif args[:2] == ["get", "manifestwork"]:
-        emit(fixture_works(state))
-    elif args[:2] == ["get", "configmap"]:
-        if len(args) < 3 or args[2].startswith("-"):
-            emit({"items": list(state["cms"].values())} if output == "json" else "")
-        elif args[2] not in state["cms"]:
-            sys.exit(1)
-        else:
-            emit(state["cms"][args[2]])
-    elif args[:2] == ["patch", "configmap"]:
-        cm = args[2]
-        operations = json.loads(args[args.index("-p") + 1])
-        if operations[0]["value"] != state["cms"][cm]["metadata"]["uid"]:
-            print("UID test failed", file=sys.stderr)
-            sys.exit(1)
-        blob = operations[1]["value"]
-        config = json.loads(blob)
-        old = json.loads(state["cms"][cm]["data"]["prometheusRuleConfig"])
-        rejected = False
-        for field in ("cpuAggregator", "memoryAggregator"):
-            try:
-                canonical(config.get(field))
-            except ValueError:
-                rejected = True
-                config[field] = old.get(field, DEFAULTS[:])
-        state["history"].append({"cm": cm, "invalid": rejected})
-        if state["mode"] == "reject_invalid_patch" and rejected:
-            path.write_text(json.dumps(state))
-            print("Forbidden: synthetic rejected patch", file=sys.stderr)
-            sys.exit(1)
-        state["cms"][cm]["data"]["prometheusRuleConfig"] = json.dumps(config) if rejected else blob
-        path.write_text(json.dumps(state))
-    elif args[:2] == ["get", "addondeploymentconfig"]:
-        emit({"spec": {"customizedVariables": []}})
-    elif output == "json":
-        emit({"items": []})
-    else:
-        emit("")
+sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
+from percentile_profiles_oc import DEFAULTS, MEMORY, fixture_state, fixture_works  # noqa: E402
 
 
 class ProfileTests(unittest.TestCase):
@@ -183,12 +29,14 @@ class ProfileTests(unittest.TestCase):
         self.initial = fixture_state()
         self.state_path.write_text(json.dumps(self.initial))
         client = self.path / "oc"
-        client.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(str(Path(__file__).resolve())) + ' --mock "$@"\n')
+        fixture = ROOT / "tests" / "fixtures" / "percentile_profiles_oc.py"
+        client.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(str(fixture)) + ' "$@"\n')
         client.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.path) + os.pathsep + os.environ["PATH"],
                         PROFILE_TEST_STATE=str(self.state_path), CONTAINER_ENGINE="true",
-                        TIMEOUT_RS_PROFILE_PROPAGATION="1", RS_PROFILE_CPU_TEST='["P90","P95"]',
-                        RS_PROFILE_MEMORY_TEST='["Max OverAll","P99"]', HUB_CONTEXT="hub", RS_RELEASE="5.0")
+                        KUBECONFIG=os.devnull, TIMEOUT_RS_PROFILE_PROPAGATION="1",
+                        RS_PROFILE_CPU_TEST='["P90","P95"]', RS_PROFILE_MEMORY_TEST='["Max OverAll","P99"]',
+                        HUB_CONTEXT="hub", RS_RELEASE="5.0")
 
     def bash(self, script, *args):
         """Run real Bash helpers with strict mode and synthetic external inputs."""
@@ -227,12 +75,16 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(result.returncode, status, result.stderr)
         for blob in ("[unclosed", "[1,2]", "{}\n{}", "null"):
             self.assertNotEqual(self.bash('rs_profile_config_summary "$1"', blob).returncode, 0)
+        blank = self.bash('rs_profile_config_summary "$1"', "# defaults\n")
+        self.assertEqual(blank.returncode, 0, blank.stderr)
+        self.assertEqual(json.loads(blank.stdout)["cpu"]["source"], "default")
 
     def test_rules_require_complete_correct_profiles(self):
         """Reject missing targets/groups/records, duplicates and wrong quantiles/headroom."""
         works = fixture_works(self.initial)
         source = {"items": [works["items"][0]]}
-        script = 'rs_profile_rules_match "$1" acm-rs-namespace-prometheus-rules \'["Max OverAll","P99","P95"]\' \'["Max OverAll","P99","P95"]\' 137'
+        script = ('rs_profile_rules_match "$1" acm-rs-namespace-prometheus-rules '
+                  '\'["Max OverAll","P99","P95"]\' \'["Max OverAll","P99"]\' 137')
         self.assertEqual(self.bash(script, json.dumps(source)).returncode, 0)
         broken = [({"items": []}, "missing rule")]
         for change in ("missing_group", "missing_record", "duplicate", "quantile", "headroom"):
@@ -259,7 +111,7 @@ class ProfileTests(unittest.TestCase):
         for kind in ("workload", "pod"):
             source = {"items": [item for item in works["items"] if item["metadata"]["namespace"] == kind + "-spoke"]}
             script = ('rs_profile_rules_match "$1" acm-rs-' + kind +
-                      '-prometheus-rules \'["Max OverAll","P99","P95"]\' \'["Max OverAll","P99","P95"]\' 137')
+                      '-prometheus-rules \'["Max OverAll","P99","P95"]\' \'["Max OverAll","P99"]\' 137')
             result = self.bash(script, json.dumps(source))
             self.assertEqual(result.returncode, 0, result.stderr)
             missing = copy.deepcopy(source)
@@ -271,12 +123,17 @@ class ProfileTests(unittest.TestCase):
         clusters = {"items": [
             {"metadata": {"name": "ns", "labels": {"vendor": "OpenShift", "target": "namespace"}}, "status": {"clusterClaims": [{"name": "region", "value": "west"}]}},
             {"metadata": {"name": "vm", "labels": {"vendor": "OpenShift", "target": "virt"}}},
-            {"metadata": {"name": "excluded", "labels": {"vendor": "OpenShift", "target": "namespace"}, "annotations": {"mcoa-override-vendor": "Other"}}}]}
-        addons = {"items": [{"metadata": {"name": "multicluster-observability-addon", "namespace": name}} for name in ("ns", "vm", "excluded")]}
+            {"metadata": {"name": "excluded", "labels": {"vendor": "OpenShift", "target": "namespace"}, "annotations": {"mcoa-override-vendor": "Other"}},
+             "status": {"clusterClaims": [{"name": "region", "value": "west"}]}},
+            {"metadata": {"name": "east", "labels": {"vendor": "OpenShift", "target": "namespace"}}, "status": {"clusterClaims": [{"name": "region", "value": "east"}]}},
+            {"metadata": {"name": "noaddon", "labels": {"vendor": "OpenShift", "target": "namespace"}}, "status": {"clusterClaims": [{"name": "region", "value": "west"}]}}]}
+        addons = {"items": [{"metadata": {"name": "multicluster-observability-addon", "namespace": name}} for name in ("ns", "vm", "excluded", "east")]}
         placement = {"spec": {"predicates": [{"requiredClusterSelector": {
             "labelSelector": {"matchExpressions": [{"key": "target", "operator": "In", "values": ["namespace"]}]},
             "claimSelector": {"matchExpressions": [{"key": "region", "operator": "In", "values": ["west"]}]}}}]}}
-        script = self.functions("bin/rs-e2e", ["e2e_profile_targets"]) + 'e2e_profile_targets "$1" "$2" "$3"'
+        source = (ROOT / "bin/rs-e2e").read_text()
+        assignment = re.search(r"^MCOA_RS_TARGETS_JQ='.*?^'\n", source, re.M | re.S).group()
+        script = assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) + 'e2e_profile_targets "$1" "$2" "$3"'
         result = self.bash(script, json.dumps(placement), json.dumps(clusters), json.dumps(addons))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "ns")
@@ -342,6 +199,8 @@ class ProfileTests(unittest.TestCase):
         for cm in self.initial["cms"]:
             report = data["profiles"][cm]
             self.assertEqual(report["cpu"]["effective"], DEFAULTS)
+            self.assertEqual(report["memory"]["effective"], MEMORY)
+            self.assertNotEqual(report["cpu"]["effective"], report["memory"]["effective"])
             self.assertEqual(len(report["rendered"]), expected_groups[cm])
             self.assertTrue(all(group["matches_config"] for group in report["rendered"]))
 
@@ -428,9 +287,33 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("rendered profiles differ", result.stdout)
         self.assertIn("Analysis complete", result.stdout + result.stderr)
 
+    def test_older_release_does_not_call_fixed_profiles_drift(self):
+        """ACM 2.17 renders only Max OverAll, so a 5.x default list is not drift."""
+        cm = copy.deepcopy(self.initial["cms"]["rs-namespace-config"])
+        works = fixture_works(self.initial)
+        result = self.bash('RS_RELEASE=2.17; rs_profile_report "$1" "$2"', json.dumps(cm), json.dumps(works))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["cpu"]["effective"], ["Max OverAll"])
+        self.assertTrue(all(group["matches_config"] is None for group in report["rendered"]))
+
+    def test_profile_phase_rejects_side_effects(self):
+        """Rolling, unrelated data and filter changes fail the phase with a reason."""
+        expectations = {
+            "mutate_rolling": "rolling groups changed",
+            "drop_data_key": "unrelated ConfigMap data differs",
+            "change_filter": "non-aggregator configuration differs",
+        }
+        for mode, reason in expectations.items():
+            with self.subTest(mode=mode):
+                state = fixture_state()
+                state["mode"] = mode
+                self.state_path.write_text(json.dumps(state))
+                result = subprocess.run([str(ROOT / "bin/rs-e2e"), "--percentile-profiles"],
+                                        env=self.env, text=True, capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(reason, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--mock":
-        mock_cli()
-    else:
-        unittest.main()
+    unittest.main()

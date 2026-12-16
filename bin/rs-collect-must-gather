@@ -188,42 +188,89 @@ analyze_eval_config() {
 # Analyze function — works on collected must-gather directory (no cluster needed)
 # =============================================================================
 
+# Read enabled/disabled/absent for one analytics feature from a collected MCO CR.
+# Args: MCO CR path, feature field name.
+# Stdout: enabled, disabled, or absent.
+# Returns: 0.
+profile_feature_file_state() {
+    local file="$1" feature="$2" enabled
+    [[ -f "$file" ]] || { printf '%s\n' absent; return 0; }
+    if ! grep -F "${feature}:" "$file" >/dev/null 2>&1; then
+        printf '%s\n' absent
+        return 0
+    fi
+    enabled=$(awk -v feature="$feature" '
+        index($0, feature ":") {grab=1}
+        grab && /enabled:/ {print $2; exit}
+    ' "$file")
+    if [[ "$enabled" == "true" ]]; then
+        printf '%s\n' enabled
+    else
+        printf '%s\n' disabled
+    fi
+}
+
 # Analyze dedicated JSON profile snapshots without accessing a cluster.
+# A missing snapshot for a feature that is absent or disabled is informational.
 # Updates do_analyze's findings/warnings counters. Missing, malformed and
 # unavailable data are reported explicitly rather than treated as defaults.
+# Args: bundle directory.
+# Globals: increments findings and warnings of the calling do_analyze.
+# Stdout: the profile section.
+# Returns: 0.
 analyze_profile_snapshots() {
-    local dir="$1" works=null cm object report path
+    local dir="$1" works=null cm object report path state feature reason cr
     log_step "Percentile Profiles"
+    if release_is_216 || release_is_217; then
+        log_info "ACM $RS_RELEASE renders only Max OverAll; percentile lists are not configurable"
+    fi
     path="$dir/hub/resources/rs-profile-manifestworks.json"
     if [[ -f "$path" ]]; then
         works=$(jq -ce 'select(.items | type == "array")' "$path" 2>/dev/null) || works=null
     fi
+    cr="$dir/hub/resources/mco-cr.yaml"
     while IFS= read -r cm; do
+        feature=$(rs_profile_feature_name "$cm") || feature=""
+        state=$(profile_feature_file_state "$cr" "$feature")
         path="$dir/hub/resources/configmap-$cm.json"
         if [[ ! -s "$path" ]]; then
-            log_warn "$cm profile snapshot unavailable; collect a new bundle or inspect its .stderr file"
-            warnings=$((warnings + 1))
+            if [[ "$state" == "enabled" ]]; then
+                log_warn "$cm profile snapshot unavailable; collect a new bundle or inspect its .stderr file"
+                ((warnings++)) || true
+            elif [[ "$state" == "disabled" ]]; then
+                log_info "$cm feature is disabled; no profile snapshot expected"
+            else
+                log_info "$cm is not part of ACM $RS_RELEASE; no profile snapshot expected"
+            fi
             continue
         fi
-        if ! object=$(jq -ce 'select(type == "object")' "$path") || \
-           ! report=$(rs_profile_report "$object" "$works"); then
-            log_error "$cm profile snapshot cannot be parsed (YAML requires Mike Farah yq v4)"
-            findings=$((findings + 1))
+        if ! object=$(jq -ce 'select(type == "object")' "$path"); then
+            log_error "$cm profile snapshot is not a JSON object"
+            ((findings++)) || true
+            continue
+        fi
+        if ! report=$(rs_profile_report "$object" "$works"); then
+            reason=$(jq -r '.error // "profile snapshot cannot be parsed"' <<< "${report:-}" 2>/dev/null || echo "profile snapshot cannot be parsed")
+            log_error "$cm $reason"
+            ((findings++)) || true
             continue
         fi
         log_info "$cm: $(jq -c '{cpu:.cpu,memory:.memory}' <<< "$report")"
+        if jq -e '.note' <<< "$report" >/dev/null; then
+            log_info "$cm: $(jq -r '.note' <<< "$report")"
+        fi
         if ! jq -e '.cpu.valid and .memory.valid' <<< "$report" >/dev/null; then
             log_error "$cm has invalid profile configuration; inspect the reported list type/name errors"
-            findings=$((findings + 1))
+            ((findings++)) || true
         fi
         if jq -e '.rendered == null or (.rendered | length) == 0' <<< "$report" >/dev/null; then
             log_warn "$cm: rendered daily profiles unavailable or not observed"
-            warnings=$((warnings + 1))
+            ((warnings++)) || true
         else
             jq -r '.rendered[] | "    " + .cluster + "/" + .group + ": CPU=" + (.cpu|tojson) + " memory=" + (.memory|tojson)' <<< "$report"
             if jq -e 'any(.rendered[]; .matches_config == false)' <<< "$report" >/dev/null; then
                 log_warn "$cm: rendered profiles differ from the configured/default profile sets"
-                warnings=$((warnings + 1))
+                ((warnings++)) || true
             fi
         fi
     done < <(rs_profile_configmap_names)

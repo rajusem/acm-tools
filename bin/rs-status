@@ -199,18 +199,31 @@ status_print_interval() {
 }
 
 # Fetch profile reports with one shared ManifestWork read and print JSON.
-# Read and parse errors stay explicit objects, never implicit default profiles.
-# Stdout: one JSON object keyed by ConfigMap name. Reads the cluster only.
+# A feature that is absent or disabled, with no ConfigMap, is skipped rather than
+# reported as a read failure. Parse errors keep the reason from rs_profile_report.
+# Stdout: one JSON object keyed by ConfigMap name.
+# Returns: 0 printed; 1 the report object could not be built.
+# Cluster changes: none.
 status_profile_reports() {
-    local works cm object report result='{}'
+    local works cm object report result='{}' mco="" state
     works=$(rs_profile_manifestworks_json 2>/dev/null) || works=null
+    mco=$($KUBE_CLI --context="$HUB_CONTEXT" get mco "$MCO_NAME" -o json --request-timeout=10s 2>/dev/null) || mco=""
     while IFS= read -r cm; do
+        if [[ -n "$mco" ]]; then
+            state=$(rs_profile_feature_state "$mco" "$cm")
+        else
+            state="enabled"
+        fi
         if object=$($KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
                 -o json --request-timeout=10s 2>/dev/null); then
-            report=$(rs_profile_report "$object" "$works") || \
-                report='{"error":"Cannot parse profile configuration; YAML requires yq v4"}'
-        else
+            report=$(rs_profile_report "$object" "$works") || true
+            if ! jq -e 'type == "object"' <<< "${report:-null}" >/dev/null 2>&1; then
+                report='{"error":"Cannot parse profile configuration"}'
+            fi
+        elif [[ "$state" == "enabled" ]]; then
             report='{"error":"ConfigMap unavailable (missing or read failed)"}'
+        else
+            report=$(jq -nc --arg skipped "$state" '{skipped:$skipped}')
         fi
         result=$(jq -c --arg cm "$cm" --argjson report "$report" '. + {($cm):$report}' <<< "$result") || return 1
     done < <(rs_profile_configmap_names)
@@ -221,11 +234,15 @@ status_profile_reports() {
 # Unknown, invalid, and unavailable rendered data stay visible.
 # Args: ConfigMap name, the JSON object from status_profile_reports.
 # Stdout: one or more text lines.
+# Returns: 0.
 status_print_profiles() {
     jq -r --arg cm "$1" '
         .[$cm] |
-        if .error then "      Profiles: " + .error
+        if .skipped == "disabled" then "      Profiles: disabled"
+        elif .skipped == "absent" then "      Profiles: not in this ACM release"
+        elif .error then "      Profiles: " + .error
         else . as $report |
+            (if .note then "      " + .note else empty end),
             (["cpu", "memory"][] | . as $resource | $report[$resource] |
                 "      " + $resource + " profiles: " +
                 (if .valid then (.effective | join(", ")) + " (" + .source + ")"
@@ -256,9 +273,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Print the right-sizing dashboard: mode, MCO CR flags, AddOnDeploymentConfig,
-# RS ConfigMaps with their configured and rendered intervals, mode-specific
-# resources, spoke PrometheusRules (unless --hub-only), operator pods,
-# COO/Perses and images. With --json, prints show_status_json instead.
+# RS ConfigMaps with their configured and rendered intervals, percentile profiles
+# in MCOA mode (including workload and pod rows), mode-specific resources, spoke
+# PrometheusRules (unless --hub-only), operator pods, COO/Perses and images.
+# With --json, prints show_status_json instead.
 # Each call is one --watch refresh.
 # Globals: resets STATUS_MANIFESTWORKS_READY and STATUS_RENDERED_INTERVALS;
 #   caches RS_YQ_V4 (rs_have_yq) for the helpers below.
@@ -400,12 +418,19 @@ show_status() {
         fi
     done
     if [[ "$mcoa_active" == true ]]; then
+        local mco_json='{}' feature_state
+        mco_json=$($KUBE_CLI get mco "$MCO_NAME" -o json 2>/dev/null || echo '{}')
         for cm in rs-workload-config rs-pod-config; do
+            feature_state=$(rs_profile_feature_state "$mco_json" "$cm")
             if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
                 echo -e "    ${GREEN}$cm: exists${NC}"
                 status_print_profiles "$cm" "$profile_reports"
-            else
+            elif [[ "$feature_state" == "enabled" ]]; then
                 echo -e "    ${RED}$cm: not found${NC}"
+            elif [[ "$feature_state" == "disabled" ]]; then
+                echo -e "    ${YELLOW}$cm: disabled${NC}"
+            else
+                echo -e "    $cm: not in ACM $RS_RELEASE"
             fi
         done
     fi
@@ -633,8 +658,9 @@ show_status() {
 
 # Print the right-sizing state as one JSON object: mode, release, the MCO
 # mode annotation, the MCO CR feature flags, the AddOnDeploymentConfig
-# variables (MCOA mode) and rs_config for both RS ConfigMaps (null when a
-# ConfigMap is missing; see status_rs_config_json).
+# variables (MCOA mode), rs_config for both RS ConfigMaps (null when a
+# ConfigMap is missing; see status_rs_config_json) and profiles for every
+# profile ConfigMap in MCOA mode.
 # Globals: loads STATUS_RENDERED_INTERVALS (status_load_manifestworks).
 # Stdout: the JSON object. Reads the cluster only.
 show_status_json() {

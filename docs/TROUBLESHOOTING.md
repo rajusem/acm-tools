@@ -6,7 +6,7 @@ Learnings and common issues encountered while developing and testing the right-s
 
 ## MCOA Cluster Selection: In-Memory Predicate Evaluation
 
-MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in-memory predicate evaluation**: placement predicates are stored inside the `rs-namespace-config` and `rs-virt-config` ConfigMaps (as a `placementConfiguration` YAML key) and evaluated against ManagedCluster objects during `Build()`. This eliminates the Placement scheduler dependency and the `ManagedClusterSetBinding` requirement.
+MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in-memory predicate evaluation**: placement predicates are stored inside the right-sizing ConfigMaps (`rs-namespace-config`, `rs-virt-config`, and, when those features are enabled, `rs-workload-config` and `rs-pod-config`) as a `placementConfiguration` YAML key and evaluated against ManagedCluster objects during `Build()`. This eliminates the Placement scheduler dependency and the `ManagedClusterSetBinding` requirement.
 
 - MCO mode still creates real Placement CRs (`rs-placement`, `rs-virt-placement`) in `open-cluster-management-global-set`
 - MCOA mode uses in-memory predicate evaluation — no Placement CRs, no separate placement ConfigMaps
@@ -20,7 +20,7 @@ MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in
 **Diagnosis**:
 ```bash
 # Check RS config ConfigMaps exist and inspect placement predicates
-kubectl get configmap rs-namespace-config rs-virt-config \
+kubectl get configmap rs-namespace-config rs-virt-config rs-workload-config rs-pod-config \
   -n open-cluster-management-observability -o yaml
 
 # Restart MCOA addon manager to force ManifestWork regeneration

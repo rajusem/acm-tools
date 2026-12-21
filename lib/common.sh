@@ -211,6 +211,77 @@ GLOBAL_SET_NAMESPACE="open-cluster-management-global-set"
 RS_ANNOTATION="observability.open-cluster-management.io/right-sizing-capable"
 ANALYTICS_NAMESPACE="observability-analytics"
 
+# Workload and pod right-sizing. Present on current MCO CRDs; absent on ACM 2.16
+# and on 2.17 builds from before these fields shipped. MCOA owns the ConfigMaps
+# and PrometheusRules (no Policy resources).
+RS_WORKLOAD_CONFIGMAP="rs-workload-config"
+RS_POD_CONFIGMAP="rs-pod-config"
+RS_WORKLOAD_PROMETHEUSRULE="acm-rs-workload-prometheus-rules"
+RS_POD_PROMETHEUSRULE="acm-rs-pod-prometheus-rules"
+RS_WORKLOAD_DASHBOARDS=(acm-rs-workload-overview acm-rs-workload-detail)
+RS_POD_DASHBOARDS=(acm-rs-pod-overview acm-rs-pod-detail)
+
+# workload_pod_rs_supported — true when the hub MCO CRD has workload right-sizing.
+# A missing field is cached for this process. API and connection errors are not,
+# so a blip cannot hide the feature for the rest of the run.
+workload_pod_rs_supported() {
+    case "${_WORKLOAD_POD_RS_SUPPORTED:-}" in
+        yes) return 0 ;;
+        no)  return 1 ;;
+    esac
+    local out rc=0
+    out=$($KUBE_CLI explain mco.spec.capabilities.platform.analytics.workloadRightSizingRecommendation \
+            --request-timeout=10s 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        _WORKLOAD_POD_RS_SUPPORTED=yes
+        return 0
+    fi
+    if [[ "$out" == *"does not exist"* || "$out" == *"not found"* || "$out" == *"doesn't have a resource type"* || "$out" == *"could not find the requested resource"* ]]; then
+        _WORKLOAD_POD_RS_SUPPORTED=no
+        return 1
+    fi
+    if [[ "${_WORKLOAD_POD_RS_EXPLAIN_WARNED:-}" != "yes" ]]; then
+        _WORKLOAD_POD_RS_EXPLAIN_WARNED=yes
+        log_warn "Could not read the MCO CRD for workload right-sizing; treating it as unsupported for this call" >&2
+    fi
+    return 1
+}
+
+# patch_mco_analytics_flags namespace=true virtualization=false [workload=true] [pod=false]
+# Only the keys passed are written. Workload and pod are rejected when the CRD lacks them.
+patch_mco_analytics_flags() {
+    local parts=() arg key val
+    for arg in "$@"; do
+        key="${arg%%=*}"
+        val="${arg#*=}"
+        [[ "$val" == "true" || "$val" == "false" ]] || {
+            log_error "Right-sizing flag $key must be true or false (got '$val')"
+            return 1
+        }
+        case "$key" in
+            namespace)      parts+=("\"namespaceRightSizingRecommendation\":{\"enabled\":${val}}") ;;
+            virtualization) parts+=("\"virtualizationRightSizingRecommendation\":{\"enabled\":${val}}") ;;
+            workload|pod)
+                if ! workload_pod_rs_supported; then
+                    log_error "This MCO CRD does not have ${key} right-sizing"
+                    return 1
+                fi
+                if [[ "$key" == "workload" ]]; then
+                    parts+=("\"workloadRightSizingRecommendation\":{\"enabled\":${val}}")
+                else
+                    parts+=("\"podRightSizingRecommendation\":{\"enabled\":${val}}")
+                fi
+                ;;
+            *) log_error "Unknown right-sizing flag: $key"; return 1 ;;
+        esac
+    done
+    [[ ${#parts[@]} -gt 0 ]] || { log_error "patch_mco_analytics_flags: no flags"; return 1; }
+    local joined
+    joined=$(IFS=,; echo "${parts[*]}")
+    kube_retry $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p \
+        "{\"spec\":{\"capabilities\":{\"platform\":{\"analytics\":{${joined}}}}}}"
+}
+
 # detect_acm_namespace — finds the MCH namespace dynamically.
 # Users can install MCH in any namespace (e.g., "ocm" instead of "open-cluster-management").
 # Must be called after switch_context to hub (so it queries the hub, not whatever was active).

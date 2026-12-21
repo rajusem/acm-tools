@@ -10,7 +10,7 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 - `--build mco|mcoa|both` — Build, push, and apply custom image(s) before running tests
 - `--image-override` — Apply existing `image-override.json` without building
 - `--phases 0-3,5,9a` — Run specific phases (comma-separated, ranges OK)
-- `--data-plane` — Include data-plane validation phases 17-22 (deploy workloads, wait for Thanos metrics, validate)
+- `--data-plane` — Include data-plane validation phases 17-22, including workload (20w) and pod (20p) metrics when the CRD has those fields
 - `--skip-vm` — Skip VM workload phases (18, 21)
 - `--no-metrics-wait` — Skip the 20-minute metrics collection wait (phase 19)
 - `--skip-perses-check` — Skip COO/Perses dashboard verification
@@ -75,8 +75,8 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 1 | Baseline resource verification | — | 2.16, 2.17, 5.0 |
 | 2a | Disable namespace RS (MCO) | — | 2.16, 2.17 |
 | 2b | Swap features (ns on, virt off) (MCO) | — | 2.16, 2.17 |
-| 2c | Disable both features (MCO) | — | 2.16, 2.17 |
-| 2d | Re-enable both features (MCO) | — | 2.16, 2.17 |
+| 2c | Disable all RS features (MCO) | — | 2.16, 2.17 |
+| 2d | Re-enable all RS features (MCO) | — | 2.16, 2.17 |
 | 2e | NamespaceBinding change (MCO) | — | 2.16, 2.17 |
 | 3 | Spoke PrometheusRule validation (MCO) | — | 2.16, 2.17 |
 | 4 | ConfigMap propagation (MCO) | — | 2.16, 2.17 |
@@ -87,9 +87,10 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 8 | Placement filter (cluster selection) | `--mode-switch` | 2.17, 5.0 |
 | 9a | Disable namespace RS (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9b | Swap features (MCOA) | `--mode-switch` | 2.17, 5.0 |
-| 9c | Disable both (MCOA) | `--mode-switch` | 2.17, 5.0 |
-| 9d | Re-enable both (MCOA) | `--mode-switch` | 2.17, 5.0 |
+| 9c | Disable all RS features (MCOA) | `--mode-switch` | 2.17, 5.0 |
+| 9d | Re-enable all RS features (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9e | NamespaceBinding change (MCOA) | `--mode-switch` | 2.17, 5.0 |
+| 9f | Workload/pod toggle (MCOA) | CRD has the fields | 2.17, 5.0 |
 | 10 | ConfigMap propagation (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 11 | MCOA → MCO switch | `--mode-switch` | **2.17 only** |
 | 12 | Version mismatch (any annotation value) | `--mode-switch` | **2.17 only** |
@@ -101,6 +102,8 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 18 | Deploy VM workloads to spoke | `--data-plane` | 2.16, 2.17, 5.0 |
 | 19 | Metrics collection wait (~20 min) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 20 | Namespace metrics validation (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
+| 20w | Workload metrics validation (Thanos) | `--data-plane`, workload CRD field | 2.17, 5.0 |
+| 20p | Pod metrics validation (Thanos) | `--data-plane`, pod CRD field | 2.17, 5.0 |
 | 21 | VM metrics validation (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 22 | Data-plane cleanup | `--data-plane` | 2.16, 2.17, 5.0 |
 

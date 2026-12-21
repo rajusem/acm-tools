@@ -590,17 +590,37 @@ check_rs_resources() {
         return
     fi
 
-    local ns_enabled virt_enabled
+    local ns_enabled virt_enabled wl_enabled="" pod_enabled=""
     ns_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' \
         --request-timeout=10s 2>/dev/null || echo "")
     virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' \
         --request-timeout=10s 2>/dev/null || echo "")
+    if workload_pod_rs_supported; then
+        wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' \
+            --request-timeout=10s 2>/dev/null || echo "")
+        pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' \
+            --request-timeout=10s 2>/dev/null || echo "")
+    fi
 
-    if [[ "$ns_enabled" != "true" && "$virt_enabled" != "true" ]]; then
-        record_pass "RS: both features disabled"
+    if [[ "$ns_enabled" != "true" && "$virt_enabled" != "true" && "$wl_enabled" != "true" && "$pod_enabled" != "true" ]]; then
+        record_pass "RS: features disabled"
         return
+    fi
+
+    # Check delivery mechanism based on release
+    local rs_mode="mco"
+    if release_is_50; then
+        rs_mode="mcoa"
+    else
+        local annotation
+        annotation=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
+            --request-timeout=10s 2>/dev/null || echo "")
+        if [[ -n "$annotation" ]]; then rs_mode="mcoa"; fi
     fi
 
     # Check ConfigMaps
@@ -615,17 +635,16 @@ check_rs_resources() {
             ((cm_issues++)) || true
         fi
     fi
-
-    # Check delivery mechanism based on release
-    local rs_mode="mco"
-    if release_is_50; then
-        rs_mode="mcoa"
-    else
-        local annotation
-        annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-            -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
-            --request-timeout=10s 2>/dev/null || echo "")
-        if [[ -n "$annotation" ]]; then rs_mode="mcoa"; fi
+    # Workload and pod ConfigMaps are created only while MCOA owns right-sizing.
+    if [[ "$rs_mode" == "mcoa" && "$wl_enabled" == "true" ]]; then
+        if ! resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" 2>/dev/null; then
+            ((cm_issues++)) || true
+        fi
+    fi
+    if [[ "$rs_mode" == "mcoa" && "$pod_enabled" == "true" ]]; then
+        if ! resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" 2>/dev/null; then
+            ((cm_issues++)) || true
+        fi
     fi
 
     local delivery_issues=0
@@ -702,9 +721,28 @@ check_rs_thanos_data() {
         --data-urlencode 'query=count(acm_rs:namespace:cpu_request)' 2>/dev/null | \
         jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
 
+    local wl_count="n/a" pod_count="n/a"
+    if workload_pod_rs_supported; then
+        wl_count=$(curl -sk --connect-timeout 10 --max-time 15 \
+            -H "Authorization: Bearer $token" \
+            "https://${route_host}/api/v1/query" \
+            --data-urlencode 'query=count(acm_rs:workload:cpu_request)' 2>/dev/null | \
+            jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+        pod_count=$(curl -sk --connect-timeout 10 --max-time 15 \
+            -H "Authorization: Bearer $token" \
+            "https://${route_host}/api/v1/query" \
+            --data-urlencode 'query=count(acm_rs:pod:cpu_request)' 2>/dev/null | \
+            jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+    fi
+
     if [[ "$ns_count" == "0" ]]; then
         add_issue "WARN" "RS data in Thanos: 0 namespace RS series" \
             "Check spoke metrics-collector (check 12) and Thanos health (check 6)"
+    elif workload_pod_rs_supported && [[ "$wl_count" == "0" || "$pod_count" == "0" ]]; then
+        add_issue "WARN" "RS data in Thanos: $ns_count namespace series, $wl_count workload series, $pod_count pod series" \
+            "Workload and pod rules federate acm_rs:workload:* and acm_rs:pod:*. Confirm those features are enabled and spoke Prometheus has evaluated the 1d rules."
+    elif workload_pod_rs_supported; then
+        record_pass "RS data in Thanos: $ns_count namespace, $wl_count workload, $pod_count pod series"
     else
         record_pass "RS data in Thanos: $ns_count namespace series"
     fi

@@ -421,7 +421,7 @@ verify_rs_cleanup() {
         fi
 
         # ConfigMaps in observability namespace (both modes — may be gone via namespace GC)
-        for name in rs-namespace-config rs-virt-config; do
+        for name in rs-namespace-config rs-virt-config "$RS_WORKLOAD_CONFIGMAP" "$RS_POD_CONFIGMAP"; do
             if $KUBE_CLI get configmap "$name" -n "$OBS_NAMESPACE" &>/dev/null; then
                 remaining+=("configmap/$name ($OBS_NAMESPACE)")
             fi

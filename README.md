@@ -217,15 +217,20 @@ Switch right-sizing between MCO (Policy) and MCOA (ManifestWork) modes.
 
 ```bash
 bin/rs-mode-switch status                    # Show current mode and state
-bin/rs-mode-switch enable                    # Enable both namespace + virtualization
+bin/rs-mode-switch enable                    # Enable namespace, virtualization, workload, and pod
 bin/rs-mode-switch enable --ns-only          # Enable namespace only
 bin/rs-mode-switch enable --virt-only        # Enable virtualization only
-bin/rs-mode-switch disable                   # Disable right-sizing
+bin/rs-mode-switch enable --workload-only    # Enable workload only
+bin/rs-mode-switch enable --pod-only         # Enable pod only
+bin/rs-mode-switch disable                   # Disable namespace, virtualization, workload, and pod
+bin/rs-mode-switch disable --workload-only   # Turn workload off, leave the others unchanged
 bin/rs-mode-switch mcoa                      # Switch to MCOA mode
 bin/rs-mode-switch mco                       # Switch to MCO mode
 ```
 
 Handles all workarounds automatically: ADC state sync wait, ConfigMap trigger for MCO mode, addon manager restart after mode switch.
+
+Workload and pod right-sizing are separate from namespace and virtualization. The MCO CR fields are `workloadRightSizingRecommendation` and `podRightSizingRecommendation`. When the field is omitted, MCO persists the namespace value once, then later namespace toggles do not change it. MCOA creates `rs-workload-config` and `rs-pod-config`, ships `acm-rs-workload-prometheus-rules` and `acm-rs-pod-prometheus-rules`, and installs Perses dashboards `acm-rs-workload-overview`, `acm-rs-workload-detail`, `acm-rs-pod-overview`, and `acm-rs-pod-detail`. These fields are written only when the installed MCO CRD has them. GPU right-sizing is independent and is not changed by `enable` or `disable`.
 
 **How mode switching works:**
 
@@ -257,7 +262,7 @@ bin/rs-status --watch                        # Refresh every 10s
 bin/rs-status --json                         # JSON output for scripting
 ```
 
-Shows: mode (MCO/MCOA), MCO CR state, ADC state, ConfigMaps, mode-specific resources (Policies or Placements/ManifestWorks), spoke PrometheusRules, operator pods, images, and COO/Perses dashboard status (MCOA mode — checks all 4 RS dashboards: `acm-rs-namespace-overview`, `acm-rightsizing-openshift-virtualization`, `acm-rightsizing-vm-overestimation`, `acm-rightsizing-vm-underestimation`).
+Shows: mode (MCO/MCOA), MCO CR state, ADC state, ConfigMaps, mode-specific resources (Policies or Placements/ManifestWorks), spoke PrometheusRules, operator pods, images, and COO/Perses dashboard status. Namespace contributes `acm-rs-namespace-overview`. Virtualization contributes `acm-rightsizing-openshift-virtualization`, `acm-rightsizing-vm-overestimation`, and `acm-rightsizing-vm-underestimation`. When the CRD supports them, workload contributes `acm-rs-workload-overview` and `acm-rs-workload-detail`, and pod contributes `acm-rs-pod-overview` and `acm-rs-pod-detail`.
 
 ### rs-e2e
 
@@ -290,8 +295,8 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 1 | Baseline verification | All RS resources exist for current mode: Placements, ConfigMaps, Policies (MCO) or ManifestWorks (MCOA), PlacementBindings, ADC state. |
 | 2a | Disable namespace RS | Disables namespace RS only — verifies namespace resources deleted (Placement, ConfigMap, Policy) while virt resources retained. Checks ADC reflects partial state. |
 | 2b | Swap features | Swaps to namespace on + virt off — verifies namespace resources restored and virt resources deleted. |
-| 2c | Disable both | Disables both RS features — verifies all RS resources cleaned up. |
-| 2d | Re-enable both | Re-enables both features — verifies full resource restoration. |
+| 2c | Disable all | Disables namespace and virtualization, and workload and pod when the CRD has those fields. Verifies the RS resources are cleaned up. |
+| 2d | Re-enable all | Re-enables those features and verifies the resources are restored. |
 | 2e | NamespaceBinding change (MCO) | Patches `namespaceBinding` to a test namespace — verifies all 6 Policy resources (Placements, Policies, PlacementBindings) move to new namespace and are cleaned up from default. Resets binding and verifies resources return. ConfigMaps unaffected (always in observability namespace). |
 | 3 | Spoke validation | Checks PlacementDecisions select managed clusters, verifies PrometheusRules exist on spokes (hub-side ManifestWork check + direct spoke `--context` check). |
 | 4 | ConfigMap propagation (MCO) | Modifies `rs-namespace-config` ConfigMap (recommendationPercentage 110→120), verifies Policy updates with new value, then reverts. Tests MCO's ConfigMap→Policy pipeline. |
@@ -301,16 +306,17 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 
 | Phase | Test | What it validates |
 |-------|------|-------------------|
-| 5 | MCO → MCOA switch | Sets `right-sizing-capable` annotation, restarts addon manager. Verifies Policies deleted, ManifestWorks with PrometheusRules created, ADC shows enabled state, specHash populated, Perses dashboards created (4 total: 1 namespace + 3 virtualization). |
+| 5 | MCO → MCOA switch | Sets `right-sizing-capable` annotation, restarts addon manager. Verifies Policies deleted, ManifestWorks with PrometheusRules created, ADC shows enabled state, specHash populated, Perses dashboards created (namespace, 3 virtualization, and when the CRD supports them, 2 workload + 2 pod). |
 | 6 | SpecHash freshness | Disables virt RS to trigger ADC change, polls for specHash change (up to 60s). Re-enables and verifies hash restores. Tests that ADC spec changes propagate to ManifestWork specHash. |
 | 7 | ConfigMap predicate | Edits ConfigMap data without MCO spec change. Verifies no Policy side-effects in MCOA mode (ConfigMap predicate should not trigger Policy creation). |
 | 8 | Placement filter | Applies `placementConfiguration` with label selector to restrict cluster selection. Verifies ManifestWork PrometheusRule distribution filters to matching clusters only, then restores defaults. Uses yaml.v2 lowercased field names. |
-| 9a | Disable namespace RS (MCOA) | Same as 2a but in MCOA mode — verifies MCOA handles partial feature disable. Also verifies namespace Perses dashboard (`acm-rs-namespace-overview`) removed while 3 virt dashboards retained. |
-| 9b | Swap features (MCOA) | Same as 2b but in MCOA mode — verifies MCOA handles feature swap. Also verifies namespace dashboard present and 3 virt dashboards removed. |
-| 9c | Disable both (MCOA) | Same as 2c but in MCOA mode — verifies MCOA cleans up all RS resources and all 4 Perses dashboards are absent. Placements may persist due to addon framework InstallStrategy (logged as warning, not failure). |
-| 9d | Re-enable both (MCOA) | Same as 2d but in MCOA mode — verifies MCOA restores all RS resources including ManifestWorks and all 4 Perses dashboards. |
+| 9a | Disable namespace RS (MCOA) | Same as 2a but in MCOA mode — verifies MCOA handles partial feature disable. The namespace Perses dashboard is removed. Virtualization dashboards stay, and workload and pod dashboards stay when those features are on. |
+| 9b | Swap features (MCOA) | Same as 2b but in MCOA mode — verifies MCOA handles feature swap. The namespace dashboard is present, the 3 virtualization dashboards are removed, and workload and pod dashboards stay when those features are on. |
+| 9c | Disable all (MCOA) | Same as 2c but in MCOA mode — verifies MCOA cleans up the RS resources, including workload and pod when those fields exist, and the RS Perses dashboards are absent. Placements may persist due to addon framework InstallStrategy (logged as warning, not failure). |
+| 9d | Re-enable all (MCOA) | Same as 2d but in MCOA mode — verifies MCOA restores the RS resources, including ManifestWorks and the namespace, virtualization, workload, and pod Perses dashboards. |
 | 9e | NamespaceBinding change (MCOA) | Patches `namespaceBinding` in MCOA mode — verifies no Policies created in either namespace (MCOA uses ManifestWorks, not Policies). Verifies ManifestWorks and ConfigMaps unaffected. |
-| 10 | ConfigMap propagation (MCOA) | Same as phase 4 but in MCOA mode — modifies ConfigMap, verifies ManifestWork PrometheusRules update with new value. Tests MCOA's ConfigMap→ManifestWork pipeline. |
+| 9f | Workload/pod toggle (MCOA) | Disables workload while pod stays on, then swaps, then re-enables both. Checks ConfigMaps, ManifestWork PrometheusRules, ADC keys, and Perses dashboards. Skipped when the MCO CRD has no workload/pod fields. |
+| 10 | ConfigMap propagation (MCOA) | Modifies ConfigMaps and verifies ManifestWork PrometheusRules update. Namespace uses `rs-namespace-config`. When workload and pod right-sizing exist, the same check runs for `rs-workload-config` and `rs-pod-config`. |
 
 **Group 3: Mode round-trip tests** (`--mode-switch` required)
 
@@ -324,7 +330,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | Phase | Test | What it validates |
 |-------|------|-------------------|
 | 13 | Uninstall cleanup (MCO) | Deletes MCO CR via `setup-observability uninstall`. Verifies all RS resources cleaned up: Placements, ConfigMaps, Policies, PlacementBindings deleted. |
-| 14 | Uninstall cleanup (MCOA) | Reinstalls MCO, enables RS, switches to MCOA mode, then deletes MCO. Verifies MCOA-specific cleanup: ManifestWork PrometheusRules removed, ClusterManagementAddon deleted, all 4 Perses dashboards absent. |
+| 14 | Uninstall cleanup (MCOA) | Reinstalls MCO, enables RS, switches to MCOA mode, then deletes MCO. Verifies MCOA-specific cleanup: ManifestWork PrometheusRules removed, ClusterManagementAddon deleted, and the namespace, virtualization, workload, and pod Perses dashboards absent. |
 | 15 | MCOA uninstall + reinstall | Deletes MCO in MCOA mode, reinstalls, verifies RS auto-defaults re-populate. Checks for stale IsMCOTerminating flag (operator caches terminating state in memory — requires pod restart). |
 | 16 | Mode switch after reinstall | After fresh MCO install, performs full MCO→MCOA→MCO round-trip. Verifies ManifestWorks and Perses dashboards created in MCOA mode, Policies restored after switching back to MCO. |
 
@@ -336,12 +342,14 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 18 | Deploy VM workloads | Checks OpenShift Virtualization installed on vm-spoke, deploys 5 VMs: `fedora-vm-1`/`fedora-vm-2` (Fedora), `rhel-vm1` (RHEL), plus deterministic underestimation fixtures `cpu-underest-vm` (pegs 1 vCPU) and `mem-underest-vm` (anonymous ~3.4 GiB fill). Skipped with `--skip-vm`. |
 | 19 | Metrics collection wait | Waits `TIMEOUT_METRICS_WAIT` seconds (default: 1200/20 min) for Thanos to ingest metrics from spoke PrometheusRules. Skipped with `--no-metrics-wait`. |
 | 20 | Namespace metrics validation | Discovers Thanos endpoint (rbac-query-proxy Route), queries all 6 `acm_rs:namespace:*` metrics for the workload namespace. Reports values or failures. |
+| 20w | Workload metrics validation | Queries federated `acm_rs:workload:*` series for the namespace workloads, including the `idle-overestimated` and `ideal-range` Deployments. Skipped when the CRD has no workload right-sizing. |
+| 20p | Pod metrics validation | Queries federated `acm_rs:pod:*` series and `acm_rs:pod:info` for the same namespaces, including pods owned by those Deployments. Skipped when the CRD has no pod right-sizing. |
 | 21 | VM metrics validation | Queries all 6 `acm_rs_vm:namespace:*` metrics for the VM workload namespace (ratio classifier: ideal/overestimated). Skipped with `--skip-vm`. |
 | 21a | VM dashboard stat/table consistency | Compares dashboard stat-panel totals against summed table-panel values for all 4 CPU/Memory × Over/Under categories, and asserts the underestimation fixtures (`cpu-underest-vm`, `mem-underest-vm`) actually make the floor-based Underestimation panels fire (non-zero). Skipped with `--skip-vm`. |
 | 21b | Stopped VM exclusion (ACM-41141) | Stops `fedora-vm-2` and verifies it is excluded from the running-VM-filtered stat/table queries. Skipped with `--skip-vm`. |
 | 22 | Data-plane cleanup | Deletes workload namespaces from spoke clusters. Robust to unreachable spokes. |
 
-Phases 5-12, 15-16 require `--mode-switch`. Phases 17-22 require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases auto-install MCO if not present and switch to the required mode before running.
+Phases 5-12 and 15-16 require `--mode-switch` on ACM 2.17. Phase 9f runs with the 5.0 and 2.17 MCOA sets when the CRD has workload and pod fields. Phases 17-22, including 20w and 20p, require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases auto-install MCO if not present and switch to the required mode before running.
 
 **Environment variables:**
 

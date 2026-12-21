@@ -132,8 +132,14 @@ class ProfileTests(unittest.TestCase):
             "labelSelector": {"matchExpressions": [{"key": "target", "operator": "In", "values": ["namespace"]}]},
             "claimSelector": {"matchExpressions": [{"key": "region", "operator": "In", "values": ["west"]}]}}}]}}
         source = (ROOT / "bin/rs-e2e").read_text()
-        assignment = re.search(r"^MCOA_RS_TARGETS_JQ='.*?^'\n", source, re.M | re.S).group()
-        script = assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) + 'e2e_profile_targets "$1" "$2" "$3"'
+        # The assignment may prefix a shared jq fragment as a double-quoted
+        # variable reference (e.g. "$MCOA_VENDOR_JQ") before the single-quoted
+        # body; tolerate both that and the plain literal form, and bring in
+        # the referenced variable's own assignment so it's defined at runtime.
+        vendor_jq = re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", source, re.M | re.S).group()
+        assignment = re.search(r'^MCOA_RS_TARGETS_JQ=(?:"\$\w+")?\'.*?^\'\n', source, re.M | re.S).group()
+        script = (vendor_jq + assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +
+                  'e2e_profile_targets "$1" "$2" "$3"')
         result = self.bash(script, json.dumps(placement), json.dumps(clusters), json.dumps(addons))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "ns")

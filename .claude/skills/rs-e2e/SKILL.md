@@ -10,6 +10,7 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 - `--build mco|mcoa|both` — Build, push, and apply custom image(s) before running tests
 - `--image-override` — Apply existing `image-override.json` without building
 - `--phases 0-3,5,9a` — Run specific phases (comma-separated, ranges OK)
+- `--percentile-profiles` — Run opt-in profile phase 10p only (unless `--phases` is also set). Cannot be combined with `--data-plane`
 - `--data-plane` — Include data-plane validation phases 17-22 (deploy workloads, wait for Thanos metrics, validate)
 - `--skip-vm` — Skip VM workload phases (18, 21, 21a, 21b)
 - `--no-metrics-wait` — Skip the 20-minute metrics collection wait (phase 19)
@@ -34,6 +35,7 @@ Run `bin/rs-e2e` with the appropriate flags. The script is fully automated and h
 | Deploy existing override then test | `bin/rs-e2e --image-override` |
 | Specific phases | `bin/rs-e2e --phases 0-3,5,9a` |
 | Evaluation interval checks | `bin/rs-e2e --phases 10b,10c,10d` |
+| Percentile profile checks | `bin/rs-e2e --percentile-profiles` |
 | Force MCOA mode | `bin/rs-e2e mcoa` |
 | Test 5.0 images on 2.17 cluster | `bin/rs-e2e --release 5.0 --skip-uninstall` |
 | Test 5.0 with data-plane + VMs | `bin/rs-e2e --release 5.0 --data-plane --yes` |
@@ -95,6 +97,7 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 10b | Evaluation interval propagation (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
 | 10c | Evaluation interval validation/write-back (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
 | 10d | Evaluation interval defaults/no-backfill (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
+| 10p | Percentile profiles (MCOA, opt-in) | `--percentile-profiles` or `--phases 10p`, yq v4, existing MCOA | **5.0+** |
 | 11 | MCOA → MCO switch | `--mode-switch` | **2.17 only** |
 | 12 | Version mismatch (any annotation value) | `--mode-switch` | **2.17 only** |
 | 13 | Uninstall cleanup — MCO mode | Destructive (prompts) | 2.16, 2.17 |
@@ -158,6 +161,9 @@ Timeouts (set in `bin/rs-e2e` or `config.sh`):
 - `TIMEOUT_RS_INTERVAL_PROPAGATION` — Seconds to wait for interval propagation, probing, and write-back (default: 180)
 - `RS_EVAL_INTERVAL_TEST` — Rolling interval used by phase 10b (default: `10m`)
 - `RS_EVAL_INTERVAL_1D_TEST` — Daily interval used by phase 10b (default: `30m`)
+- `TIMEOUT_RS_PROFILE_PROPAGATION` — Seconds to wait for profile write-back (default: `180`)
+- `RS_PROFILE_CPU_TEST` — JSON CPU profile list used by phase 10p (default: `["P90","P95"]`)
+- `RS_PROFILE_MEMORY_TEST` — JSON memory profile list used by phase 10p (default: `["Max OverAll","P99"]`)
 - `TIMEOUT_PERSES_DASHBOARD` — Seconds to wait for Perses dashboard convergence (default: 300)
 - `TIMEOUT_COO_INSTALL` — Seconds to wait for COO installation before checking Perses (default: 120, in `config.sh`)
 - `TIMEOUT_MW_STUCK` — Seconds before a deleting ManifestWork is considered stuck (default: 120, in `config.sh`)

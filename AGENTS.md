@@ -22,6 +22,8 @@ acm-tools/
   README.md              # User-facing documentation (tool usage, phases, examples)
   docs/                  # Documentation
     TROUBLESHOOTING.md   # Right-sizing migration troubleshooting learnings
+    PERCENTILE-PROFILES.md # CPU/memory percentile profile contract and phase 10p
+  tests/                 # Offline Python regression tests
   config.sh              # Shared configuration (registry, contexts, repos, timeouts)
   image-override.json    # Image override entries (edit to add/remove images)
   lib/common.sh          # Shared library (logging, helpers, constants)
@@ -42,15 +44,17 @@ All scripts live in `bin/` and source `lib/common.sh`. Run any script with `--he
 | `upgrade-acm` | Upgrade ACM/MCE via OLM; `list-channels`, `apply-mce-catalog`, `fix-mce` for stable-5.0 |
 | `setup-observability` | Install/uninstall MCO, object storage, and observability pipeline |
 | `image-override` | Build, push, and apply custom MCO/MCOA images from local repos |
-| `rs-e2e` | End-to-end right-sizing validation (39 phase entries, including configurable evaluation intervals, MCO/MCOA modes, non-OpenShift vendor simulation, and data-plane) |
+| `rs-e2e` | End-to-end right-sizing validation (39 phase entries, including configurable evaluation intervals, percentile profiles, MCO/MCOA modes, non-OpenShift vendor simulation, and data-plane) |
 | `rs-status` | Dashboard showing right-sizing state (mode, ConfigMaps, ADC, policies) |
 | `rs-mode-switch` | Switch between MCO and MCOA right-sizing modes |
 | `rs-collect-must-gather` | Collect diagnostic data for right-sizing issues |
 | `cluster-diagnose` | Automated cluster health diagnostic (16 checks, issues + fix commands) |
 | `add-managed-cluster` | Import/re-import managed clusters (klusterlet cleanup, pull secret sync) |
 | `sno-virt` | Enable/validate OpenShift Virtualization on an AWS SNO cluster (EC2 nested virt) |
+| `clusterpool` | Preview or update Hive OpenShift images and create AWS ClusterPools from templates |
 
-Stand-alone helpers (Python, no cluster access) live in `utility/`; see `utility/README.md`.
+Stand-alone helpers (Python) live in `utility/`; see `utility/README.md`. They do not use
+`lib/common.sh` or `config.sh`. `rotate-pool-aws-credentials.py` reads and updates hub Secrets.
 
 ## Configuration
 

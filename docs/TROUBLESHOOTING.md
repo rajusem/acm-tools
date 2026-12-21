@@ -4,6 +4,24 @@ Learnings and common issues encountered while developing and testing the right-s
 
 ---
 
+## Percentile profiles are missing, rejected, or differ from configuration
+
+Run `bin/rs-status --hub-only` to compare independent CPU/memory lists with
+observed daily-group profiles. Invalid names reject the entire affected list;
+`P0`, `P100`, decimal percentiles and names such as `M80` are unsupported.
+Missing/null/empty lists use `Max OverAll`, `P99`, and `P95` on a capable MCOA.
+A missing YAML parser is an error, not evidence that the defaults are configured.
+
+`bin/rs-e2e --percentile-profiles` runs the opt-in `10p` phase against the existing
+MCOA deployment and restores its captured configuration. It fails if an expected
+target lacks the requested rules, including when an older image ignores the
+profile fields. It checks each enabled feature's placement separately.
+
+New must-gather bundles include clean JSON profile snapshots with separate stderr.
+Offline analysis reports invalid lists, observed profile drift, and missing data.
+See [the profile guide](PERCENTILE-PROFILES.md) for prerequisites, examples,
+restoration behavior, and the difference between observed status and E2E coverage.
+
 ## MCOA Cluster Selection: In-Memory Predicate Evaluation
 
 MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in-memory predicate evaluation**: placement predicates are stored inside the `rs-namespace-config` and `rs-virt-config` ConfigMaps (as a `placementConfiguration` YAML key) and evaluated against ManagedCluster objects during `Build()`. This eliminates the Placement scheduler dependency and the `ManagedClusterSetBinding` requirement.

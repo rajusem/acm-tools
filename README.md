@@ -6,7 +6,7 @@ CLI utilities for managing ACM (Advanced Cluster Management) observability and r
 
 - `oc` or `kubectl` in PATH
 - `jq` for JSON processing
-- `yq` v4 to read and edit the YAML right-sizing ConfigMap blobs: required by `rs-e2e` phases 4 and 10a-10d. Optional elsewhere: without it, `rs-status` and `rs-collect-must-gather` skip the configured intervals of a YAML blob, and `rs-e2e` phases 20 and 21 assume a `recommendationPercentage` of 110 for a YAML blob
+- `yq` v4 to read and edit the YAML right-sizing ConfigMap blobs: required by `rs-e2e` phases 4 and 10a-10d, and by profile diagnostics when `prometheusRuleConfig` is YAML. Optional elsewhere: without it, `rs-status` and `rs-collect-must-gather` skip the configured intervals of a YAML blob, and `rs-e2e` phases 20 and 21 assume a `recommendationPercentage` of 110 for a YAML blob. JSON profile blobs still parse with `jq` alone
 - `podman` or `docker` for image builds (used by config auto-detection)
 - Kubeconfig contexts configured for hub and spoke clusters
 
@@ -48,6 +48,21 @@ export VM_SPOKE_CONTEXT="vm-spoke"               # default: hub (if no separate 
 ```
 
 ## Tools
+
+### clusterpool
+
+Preview or change the OpenShift release image for Hive ClusterPools, or create an AWS pool from a template in the same namespace. The command defaults to Collective and `obs-int-analytics`. Override the target with `--server`, `--context`, or `--namespace`, or set `CLUSTERPOOL_SERVER` and `CLUSTERPOOL_NAMESPACE` in the environment or `config.sh`.
+
+```bash
+bin/clusterpool update-image --version 5.0 obsint-sno-2xlarge-5 obsint-sno-4xlarge-5
+bin/clusterpool create-pool --version 5.1 obsint-sno-4xlarge-5 obsint-sno-4xlarge-51
+```
+
+Both examples preview. Use `--image-set` to pin the exact image set from the preview, then add `--apply` to write. Hive deletes and reprovisions unclaimed clusters over time. Already-claimed clusters keep their installed release. Pending claims can receive an old-release cluster during the rollout. On apply, the tool preflights every patch with server-side dry-run before submitting any updates.
+
+Pool creation needs read access to the relevant install-config Secrets. It copies the source template to `<NEW_POOL>-install-config`, or uses an existing template supplied with `--install-config-secret`. It reuses the source AWS and pull-secret references. The new pool defaults to size `0` and provisions on demand when claimed. It clears `runningCount`, so idle standbys hibernate, and inherits the source's `maxSize`, which caps the total number of claimed and unclaimed clusters. The requested size must fit within that cap. On rerun, a managed copy must still match the source template. Install ACM and MCE separately if the claimed cluster will serve as a hub.
+
+Run the ClusterPool mock tests with `python3 -B -m unittest discover -s tests -p 'test_clusterpool.py'`. They use Bash, jq, and Python and run without a cluster.
 
 ### install-custom-acm
 
@@ -439,7 +454,7 @@ bin/rs-status --watch                        # Refresh every 10s
 bin/rs-status --json                         # JSON output for scripting
 ```
 
-Shows: mode (MCO/MCOA), MCO CR state, ADC state, ConfigMaps, mode-specific resources (Policies or Placements/ManifestWorks), spoke PrometheusRules, operator pods, images, and COO/Perses dashboard status (MCOA mode — checks all 4 RS dashboards: `acm-rs-namespace-overview`, `acm-rightsizing-openshift-virtualization`, `acm-rightsizing-vm-overestimation`, `acm-rightsizing-vm-underestimation`).
+Shows: mode (MCO/MCOA), MCO CR state, ADC state, ConfigMaps, mode-specific resources (Policies or Placements/ManifestWorks), spoke PrometheusRules, operator pods, images, and COO/Perses dashboard status (MCOA mode — checks all 4 RS dashboards: `acm-rs-namespace-overview`, `acm-rightsizing-openshift-virtualization`, `acm-rightsizing-vm-overestimation`, `acm-rightsizing-vm-underestimation`). In MCOA mode it also shows configured and observed CPU/memory percentile profiles for the four right-sizing ConfigMaps. `rs-status --json` includes those reports under `profiles`.
 
 ### rs-e2e
 
@@ -447,7 +462,7 @@ End-to-end validation of right-sizing resource lifecycle across MCO and MCOA mod
 
 ```bash
 bin/rs-e2e                                   # Phases 0-4a, 13-14 (core tests)
-bin/rs-e2e --mode-switch                     # All phases 0-16 (includes MCOA mode switching)
+bin/rs-e2e --mode-switch                     # Mode-switch phases (10p stays opt-in)
 bin/rs-e2e --skip-uninstall                  # Phases 0-4a only (no MCO deletion)
 bin/rs-e2e --skip-uninstall --data-plane     # Control-plane + data-plane validation
 bin/rs-e2e --mode-switch --data-plane --yes  # All phases + data-plane, auto-confirm
@@ -456,6 +471,8 @@ bin/rs-e2e --release 5.0 --skip-uninstall    # 5.0 control-plane; interval phase
 bin/rs-e2e --phases 0-3,5,9a                 # Run specific phases (ranges OK)
 bin/rs-e2e --phases 17-22 --skip-vm          # Data-plane only, no VMs
 bin/rs-e2e --release 5.1                     # Run only evaluation interval tests (10b-10d)
+bin/rs-e2e --percentile-profiles             # Run profile phase 10p only
+bin/rs-e2e --phases 10p                      # Same phase when an explicit phase list is required
 bin/rs-e2e --build mco                       # Build MCO image, then run tests
 bin/rs-e2e --build both                      # Build MCO + MCOA images, then run tests
 bin/rs-e2e --image-override                  # Apply image-override.json, then run tests
@@ -480,7 +497,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 4 | ConfigMap propagation (MCO) | Modifies `rs-namespace-config` ConfigMap (recommendationPercentage 110→120), verifies Policy updates with new value, then reverts. Tests MCO's ConfigMap→Policy pipeline. |
 | 4a | ConfigMap coexistence (MCO+MCOA) | Enables incident detection to trigger MCOA deployment while RS stays in MCO mode. Verifies RS ConfigMaps survive, no ManifestWork PrometheusRules or Perses dashboards created, and ADC `rightSizingDelegated=false`. Tests delegation signal. |
 
-**Group 2: MCOA-mode tests** (phases 5–12 require `--mode-switch` when selected; the 5.x default set also includes the interval checks)
+**Group 2: MCOA-mode tests** (phases 5–12 except 10p require `--mode-switch` when selected; 10p is opt-in. The 5.x default set also includes the interval checks)
 
 | Phase | Test | What it validates |
 |-------|------|-------------------|
@@ -498,6 +515,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 10b | Evaluation interval propagation (MCOA) | On ACM >= 5.1, or after explicit `--release 5.1` opt-in, verifies rolling/daily group intervals and PromQL lookbacks on every expected ManifestWork target at the test values and at the inclusive minima, then inclusive maxima, seconds-unit values, and the interval the live spoke Prometheus has loaded (admission/runtime). Without the override, skips on older/unknown releases; also skips with `--data-plane`. |
 | 10c | Evaluation interval validation/write-back (MCOA) | Verifies per-key range/shape rejection, cold-cache defaults after an MCOA restart, write-back, aggregator preservation, and per-ConfigMap cache isolation. |
 | 10d | Evaluation interval defaults/no-backfill (MCOA) | Verifies defaults on a newly recreated ConfigMap, no backfill on an existing ConfigMap, and legal but wasteful interval ordering. |
+| 10p | Percentile profiles (MCOA, opt-in) | Independent CPU/memory lists, invalid-list rejection, removal, canonicalization, defaults, expressions, and original configuration restoration. |
 
 **Group 3: Mode round-trip tests** (`--mode-switch` required)
 
@@ -528,7 +546,7 @@ Runs automated test phases that validate the full right-sizing resource lifecycl
 | 21b | Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623) | Checks that the hub Thanos query path returns data, waits until the hub counts `fedora-vm-2` as running, stops it, and verifies it is excluded from the running-VM-filtered stat/table queries. In MCOA mode it also reads the deployed `acm-rightsizing-openshift-virtualization` PersesDashboard: all 4 stat panels must be pinned with `@ end()`, the query path must keep `@ end()` fixed over a 1-week range, and the CPU/Memory overestimation stat queries — run as range queries, the way Perses runs stat panels — must count the stopped VM nowhere, while the pre-fix query (no `@ end()`) still shows its stale value. The VM is restarted on exit, including after Ctrl-C. Skipped with `--skip-vm`; the Perses part is skipped in MCO mode and with `--skip-perses-check`. See [TROUBLESHOOTING](docs/TROUBLESHOOTING.md#phase-21b-perses-stat-panel-check-mcoa-620621623). |
 | 22 | Data-plane cleanup | Deletes workload namespaces from spoke clusters. Robust to unreachable spokes. |
 
-Phases 5-12, 15-16 require `--mode-switch`. Phases 10b-10d run only when the detected ACM version is >= 5.1 or the operator explicitly opts in with `--release 5.1`; custom image overrides alone do not bypass the release gate. The explicit 5.1 override defaults to only phases 10b-10d. Phases 4 and 10a-10d need `yq` v4 and fail before any cluster change without it. Phases 10b-10d run in MCOA mode only and skip with `--data-plane` because interval changes perturb the data-plane's settling profiles. Phases 17-22 require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases auto-install MCO if not present and switch to the required mode before running.
+Phases 5-12, 15-16 require `--mode-switch`. Phases 10b-10d run only when the detected ACM version is >= 5.1 or the operator explicitly opts in with `--release 5.1`; custom image overrides alone do not bypass the release gate. The explicit 5.1 override defaults to only phases 10b-10d. Phases 4, 10a-10d and 10p need `yq` v4 and fail before any cluster change without it. Phases 10b-10d run in MCOA mode only and skip with `--data-plane` because interval changes perturb the data-plane's settling profiles. Phase 10p is opt-in (`--percentile-profiles` or `--phases 10p`), does not require `--mode-switch`, is not selected by an ordinary run or `--phases 10`, and cannot be combined with `--data-plane`. It needs an existing MCOA deployment on ACM 5.0 or newer and does not install MCO or switch modes. See [PERCENTILE-PROFILES.md](docs/PERCENTILE-PROFILES.md). Phases 17-22 require `--data-plane`. Both can be combined with explicit `--phases` selection. Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed. All phases except 10p auto-install MCO if not present and switch to the required mode before running.
 
 #### Configurable MCOA evaluation intervals
 
@@ -550,6 +568,9 @@ Values must be a single Prometheus duration (`ms`, `s`, `m`, `h`, `d`, `w`, or `
 - `TIMEOUT_RS_INTERVAL_PROPAGATION` — Seconds to wait for MCOA interval probe/write-back (default: 180)
 - `RS_EVAL_INTERVAL_TEST` — Rolling interval used by phase 10b (default: `10m`)
 - `RS_EVAL_INTERVAL_1D_TEST` — Daily interval used by phase 10b (default: `30m`)
+- `TIMEOUT_RS_PROFILE_PROPAGATION` — Seconds to wait for profile write-back and rendered rules (default: 180)
+- `RS_PROFILE_CPU_TEST` — JSON CPU profile list used by phase 10p (default: `["P90","P95"]`)
+- `RS_PROFILE_MEMORY_TEST` — JSON memory profile list used by phase 10p (default: `["Max OverAll","P99"]`)
 - `TIMEOUT_PERSES_DASHBOARD` — Seconds to wait for Perses dashboard convergence (default: 60)
 - `TIMEOUT_METRICS_WAIT` — Seconds to wait for Thanos metric ingestion (default: 1200)
 - `TIMEOUT_VM_BOOT` — Seconds to wait for VM workloads to boot (default: 600)
@@ -571,7 +592,13 @@ bin/rs-collect-must-gather --skip-spoke             # Hub only
 bin/rs-collect-must-gather --log-lines 1000         # More log lines
 ```
 
-Collects MCO/MCOA operator logs, resource states (MCO CR, CMA, ADC, ConfigMaps, Policies, Placements, ManifestWorks), events, spoke PrometheusRules, and agent logs into a timestamped directory. ConfigMaps are saved as both YAML and machine-readable JSON so `analyze` can validate evaluation intervals and normalized ManifestWork drift offline.
+Collects MCO/MCOA operator logs, resource states (MCO CR, CMA, ADC, ConfigMaps, Policies, Placements, ManifestWorks), events, spoke PrometheusRules, and agent logs into a timestamped directory. ConfigMaps are saved as both YAML and machine-readable JSON so `analyze` can validate evaluation intervals, percentile profiles, and normalized ManifestWork drift offline. Profile snapshots are `hub/resources/configmap-rs-*-config.json` and `hub/resources/rs-profile-manifestworks.json`, with command warnings kept in sibling `.stderr` files.
+
+Offline profile checks:
+
+```bash
+python3 -B -m unittest discover -s tests -p 'test_percentile_profiles.py' -v
+```
 
 ### cluster-diagnose
 
@@ -590,11 +617,12 @@ The `analyze` subcommand examines collected data offline (no cluster connection 
 
 ## Utilities
 
-Stand-alone helpers in `utility/`. They never connect to a cluster. Usage: [utility/README.md](utility/README.md).
+Stand-alone helpers in `utility/`, including AWS credential rotation for Hive cluster pools. See [utility/README.md](utility/README.md) for usage.
 
 | Utility | Purpose |
 |---------|---------|
 | `konflux-pr-image.py` | Find the Konflux image built for a GitHub PR: build status, image, quay.io expiry, and `image-override.json` entries |
+| `rotate-pool-aws-credentials.py` | Rotate AWS credentials for Hive cluster pools. See the [reviewed Hive preview and apply commands](utility/README.md#limited-hive-rotation). |
 
 ## Claude Code Skills
 

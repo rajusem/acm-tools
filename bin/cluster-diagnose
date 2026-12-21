@@ -649,6 +649,12 @@ check_rs_resources() {
 
     local delivery_issues=0
     if [[ "$rs_mode" == "mco" ]]; then
+        # Workload and pod have no Policy resources. A cluster with only those
+        # features on is not missing namespace or virtualization policies.
+        if [[ "$ns_enabled" != "true" && "$virt_enabled" != "true" ]]; then
+            record_pass "RS resources (MCO mode): namespace and virtualization disabled"
+            return
+        fi
         # MCO mode — check Policies (use fully-qualified name to avoid Kyverno collision)
         local policy_count
         policy_count=$($KUBE_CLI get policy.policy.open-cluster-management.io \
@@ -679,7 +685,8 @@ mws=json.load(sys.stdin).get('items',[])
 total=0
 for mw in mws:
     for m in mw.get('spec',{}).get('workload',{}).get('manifests',[]):
-        if m.get('kind')=='PrometheusRule' and 'acm-rs' in m.get('metadata',{}).get('name',''):
+        name=m.get('metadata',{}).get('name','')
+        if m.get('kind')=='PrometheusRule' and 'acm-rs' in name and 'acm-rs-gpu' not in name:
             total+=1
 print(total)
 " 2>/dev/null || echo "0")
@@ -721,30 +728,46 @@ check_rs_thanos_data() {
         --data-urlencode 'query=count(acm_rs:namespace:cpu_request)' 2>/dev/null | \
         jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
 
-    local wl_count="n/a" pod_count="n/a"
+    # Only query workload and pod series while that feature is enabled.
+    # A supported CRD with the feature off has no series, and that is healthy.
+    local wl_enabled="" pod_enabled="" wl_count="" pod_count=""
     if workload_pod_rs_supported; then
-        wl_count=$(curl -sk --connect-timeout 10 --max-time 15 \
-            -H "Authorization: Bearer $token" \
-            "https://${route_host}/api/v1/query" \
-            --data-urlencode 'query=count(acm_rs:workload:cpu_request)' 2>/dev/null | \
-            jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
-        pod_count=$(curl -sk --connect-timeout 10 --max-time 15 \
-            -H "Authorization: Bearer $token" \
-            "https://${route_host}/api/v1/query" \
-            --data-urlencode 'query=count(acm_rs:pod:cpu_request)' 2>/dev/null | \
-            jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+        wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' \
+            --request-timeout=10s 2>/dev/null || echo "")
+        pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' \
+            --request-timeout=10s 2>/dev/null || echo "")
+        if [[ "$wl_enabled" == "true" ]]; then
+            wl_count=$(curl -sk --connect-timeout 10 --max-time 15 \
+                -H "Authorization: Bearer $token" \
+                "https://${route_host}/api/v1/query" \
+                --data-urlencode 'query=count(acm_rs:workload:cpu_request)' 2>/dev/null | \
+                jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+        fi
+        if [[ "$pod_enabled" == "true" ]]; then
+            pod_count=$(curl -sk --connect-timeout 10 --max-time 15 \
+                -H "Authorization: Bearer $token" \
+                "https://${route_host}/api/v1/query" \
+                --data-urlencode 'query=count(acm_rs:pod:cpu_request)' 2>/dev/null | \
+                jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+        fi
     fi
+    ns_count=$(printf '%s' "$ns_count" | tr -cd '0-9.'); ns_count="${ns_count:-0}"
+    wl_count=$(printf '%s' "$wl_count" | tr -cd '0-9.')
+    pod_count=$(printf '%s' "$pod_count" | tr -cd '0-9.')
+    [[ "$wl_enabled" == "true" && -z "$wl_count" ]] && wl_count=0
+    [[ "$pod_enabled" == "true" && -z "$pod_count" ]] && pod_count=0
 
-    if [[ "$ns_count" == "0" ]]; then
-        add_issue "WARN" "RS data in Thanos: 0 namespace RS series" \
-            "Check spoke metrics-collector (check 12) and Thanos health (check 6)"
-    elif workload_pod_rs_supported && [[ "$wl_count" == "0" || "$pod_count" == "0" ]]; then
-        add_issue "WARN" "RS data in Thanos: $ns_count namespace series, $wl_count workload series, $pod_count pod series" \
-            "Workload and pod rules federate acm_rs:workload:* and acm_rs:pod:*. Confirm those features are enabled and spoke Prometheus has evaluated the 1d rules."
-    elif workload_pod_rs_supported; then
-        record_pass "RS data in Thanos: $ns_count namespace, $wl_count workload, $pod_count pod series"
+    local detail="$ns_count namespace series"
+    [[ -n "$wl_count" ]] && detail="$detail, $wl_count workload series"
+    [[ -n "$pod_count" ]] && detail="$detail, $pod_count pod series"
+
+    if [[ "$ns_count" == "0" || ( "$wl_enabled" == "true" && "$wl_count" == "0" ) || ( "$pod_enabled" == "true" && "$pod_count" == "0" ) ]]; then
+        add_issue "WARN" "RS data in Thanos: $detail" \
+            "Check spoke metrics-collector (check 12) and Thanos health (check 6). Workload and pod series stay empty until those features are enabled and the 1d rules have evaluated."
     else
-        record_pass "RS data in Thanos: $ns_count namespace series"
+        record_pass "RS data in Thanos: $detail"
     fi
 }
 

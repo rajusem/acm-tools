@@ -370,14 +370,21 @@ show_status() {
             echo -e "    ${RED}Perses pod: not found${NC}"
         fi
 
-        # Perses dashboards
-        local dashboard_count
-        dashboard_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
-        if [[ "$dashboard_count" -gt 0 ]]; then
-            echo -e "    ${GREEN}Perses dashboards: $dashboard_count${NC}"
-            $KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep "acm-rs\|acm-rightsizing" | awk -v g="$GREEN" -v nc="$NC" '{print "      - " g $1 nc}'
+        # Perses dashboards. GPU is listed, but it is not part of the expected count.
+        local dashboard_count expected_dashboards dash_color dash_lines
+        dashboard_count=$(count_managed_rs_dashboards)
+        expected_dashboards=$(rs_expected_dashboards "$ns_enabled" "$virt_enabled" "$wl_enabled" "$pod_enabled")
+        dash_lines=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -E 'acm-rs|acm-rightsizing' || true)
+        if [[ "$expected_dashboards" -eq 0 ]]; then
+            dash_color="$YELLOW"
+        elif [[ "$dashboard_count" -ge "$expected_dashboards" ]]; then
+            dash_color="$GREEN"
         else
-            echo -e "    ${RED}Perses dashboards: 0${NC}"
+            dash_color="$RED"
+        fi
+        echo -e "    ${dash_color}Perses dashboards: $dashboard_count (expected $expected_dashboards)${NC}"
+        if [[ -n "$dash_lines" ]]; then
+            printf '%s\n' "$dash_lines" | awk -v g="$GREEN" -v nc="$NC" '{print "      - " g $1 nc}'
         fi
 
         # UIPlugin

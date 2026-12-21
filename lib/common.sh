@@ -221,6 +221,30 @@ RS_POD_PROMETHEUSRULE="acm-rs-pod-prometheus-rules"
 RS_WORKLOAD_DASHBOARDS=(acm-rs-workload-overview acm-rs-workload-detail)
 RS_POD_DASHBOARDS=(acm-rs-pod-overview acm-rs-pod-detail)
 
+# rs_expected_dashboards ns virt workload pod
+# namespace=1, virtualization=3, workload=2, pod=2. GPU is not included.
+rs_expected_dashboards() {
+    local n=0
+    [[ "${1:-}" == "true" ]] && n=$((n + 1))
+    [[ "${2:-}" == "true" ]] && n=$((n + 3))
+    [[ "${3:-}" == "true" ]] && n=$((n + 2))
+    [[ "${4:-}" == "true" ]] && n=$((n + 2))
+    echo "$n"
+}
+
+# count_managed_rs_dashboards prints how many namespace, virtualization,
+# workload, and pod Perses dashboards exist. The GPU dashboard is omitted
+# because enable/disable does not manage it, and it must not fill the count.
+count_managed_rs_dashboards() {
+    local lines filtered
+    lines=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null \
+        | grep -E 'acm-rs|acm-rightsizing' || true)
+    [[ -z "${lines//[[:space:]]/}" ]] && { echo 0; return 0; }
+    filtered=$(printf '%s\n' "$lines" | grep -v 'acm-rs-gpu' || true)
+    [[ -z "${filtered//[[:space:]]/}" ]] && { echo 0; return 0; }
+    printf '%s\n' "$filtered" | wc -l | tr -d ' '
+}
+
 # workload_pod_rs_supported — true when the hub MCO CRD has workload right-sizing.
 # A missing field is cached for this process. API and connection errors are not,
 # so a blip cannot hide the feature for the rest of the run.

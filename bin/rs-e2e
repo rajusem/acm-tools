@@ -17,8 +17,8 @@
 #   1    Baseline resource verification
 #   2a   Disable namespace RS only
 #   2b   Swap features (ns on, virt off)
-#   2c   Disable both features
-#   2d   Re-enable both features
+#   2c   Disable all RS features
+#   2d   Re-enable all RS features
 #   3    Spoke PrometheusRule validation
 #   4    ConfigMap propagation (MCO)
 #   4a   ConfigMap coexistence (MCO+MCOA)
@@ -30,8 +30,8 @@
 #   8    Placement filter              (--mode-switch)
 #   9a   Disable namespace RS (MCOA)   (--mode-switch)
 #   9b   Swap features (MCOA)          (--mode-switch)
-#   9c   Disable both (MCOA)           (--mode-switch)
-#   9d   Re-enable both (MCOA)         (--mode-switch)
+#   9c   Disable all RS features (MCOA) (--mode-switch)
+#   9d   Re-enable all RS features (MCOA) (--mode-switch)
 #   9e   NamespaceBinding change (MCOA) (--mode-switch)
 #   9f   Workload/pod toggle (MCOA)    (CRD must have the fields)
 #   10   ConfigMap propagation (MCOA)  (--mode-switch)
@@ -894,10 +894,17 @@ verify_adc_delegation() {
 
 count_mw_prometheusrules() {
     local expect_zero="${1:-false}"
+    # ignore_gpu=true leaves acm-rs-gpu-prometheus-rules out of the count.
+    # GPU stays enabled when namespace, virtualization, workload, and pod are off.
+    local ignore_gpu="${2:-false}"
     MW_PR_COUNT=0
     MW_PR_ERRORS=0
     local mc_list
     mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
+    local name_filter='select(.metadata.name | test("acm-rs"))'
+    if [[ "$ignore_gpu" == "true" ]]; then
+        name_filter='select(.metadata.name | test("acm-rs")) | select(.metadata.name | test("acm-rs-gpu") | not)'
+    fi
 
     for mc in $mc_list; do
         local count=0
@@ -917,7 +924,7 @@ count_mw_prometheusrules() {
             fi
             local c
             c=$(echo "$mw_json" | \
-                jq '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | select(.metadata.name | test("acm-rs"))] | length' \
+                jq "[.spec.workload.manifests[]? | select(.kind==\"PrometheusRule\") | ${name_filter}] | length" \
                 2>/dev/null || echo 0)
             count=$((count + c))
         done
@@ -971,6 +978,7 @@ verify_all_rs_resources_exist() {
 
 verify_all_rs_resources_deleted() {
     local mode="$1"
+    local ignore_gpu="${2:-false}"
     local errors=0
 
     if [[ "$mode" == "mco" || "$mode" == "uninstall" ]]; then
@@ -994,7 +1002,10 @@ verify_all_rs_resources_deleted() {
 
     if [[ "$mode" == "mcoa" || "$mode" == "uninstall" ]]; then
         log_substep "Checking ManifestWork PrometheusRules"
-        count_mw_prometheusrules "true"
+        if [[ "$ignore_gpu" == "true" ]]; then
+            log_info "  GPU PrometheusRules are not part of this check"
+        fi
+        count_mw_prometheusrules "true" "$ignore_gpu"
         if [[ $MW_PR_COUNT -gt 0 ]]; then
             log_error "  ManifestWorks: $MW_PR_COUNT RS PrometheusRule(s) remain"
             ((errors++)) || true
@@ -2854,7 +2865,8 @@ phase_9c() {
     fi
 
     log_substep "Verifying all RS resources deleted"
-    verify_all_rs_resources_deleted "mcoa" || ((errors++)) || true
+    # GPU right-sizing stays on, so its PrometheusRule is allowed to remain.
+    verify_all_rs_resources_deleted "mcoa" true || ((errors++)) || true
 
     log_substep "Checking ADC state"
     verify_adc_flags "disabled" "disabled" "disabled" "disabled" || ((errors++)) || true

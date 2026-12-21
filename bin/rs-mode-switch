@@ -80,17 +80,6 @@ _log_rs_flag() {
     fi
 }
 
-# rs_expected_dashboards ns virt workload pod — Perses dashboards MCOA creates.
-# namespace=1, virtualization=3, workload=2 (overview+detail), pod=2 (overview+detail).
-rs_expected_dashboards() {
-    local n=0
-    [[ "$1" == "true" ]] && n=$((n + 1))
-    [[ "$2" == "true" ]] && n=$((n + 3))
-    [[ "$3" == "true" ]] && n=$((n + 2))
-    [[ "$4" == "true" ]] && n=$((n + 2))
-    echo "$n"
-}
-
 do_switch_mcoa() {
     if release_is_50;  then log_info "ACM 5.0: Always MCOA — no switch needed"; return 0; fi
     if release_is_216; then log_error "ACM 2.16 does not support MCOA mode"; exit 1; fi
@@ -230,7 +219,7 @@ do_switch_mcoa() {
                     local dash_ready=false
                     for ((i=0; i<dash_timeout; i+=10)); do
                         local dash_count
-                        dash_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
+                        dash_count=$(count_managed_rs_dashboards)
                         if [[ "$dash_count" -ge "$expected_dashboards" ]]; then
                             dash_ready=true
                             break
@@ -625,7 +614,7 @@ do_status() {
         expected_dashboards=$(rs_expected_dashboards "$ns_state" "$virt_state" "$wl_state" "$pod_state")
 
         local dashboard_count
-        dashboard_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
+        dashboard_count=$(count_managed_rs_dashboards)
         if [[ "$dashboard_count" -ge "$expected_dashboards" && "$expected_dashboards" -gt 0 ]]; then
             log_success "  Perses dashboards: $dashboard_count (expected $expected_dashboards)"
         elif [[ "$expected_dashboards" -eq 0 ]]; then

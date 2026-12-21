@@ -14,7 +14,7 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 - `--data-plane` — Include data-plane validation phases 17-22 (deploy workloads, wait for Thanos metrics, validate)
 - `--skip-vm` — Skip VM workload phases (18, 21, 21a, 21b)
 - `--no-metrics-wait` — Skip the 20-minute metrics collection wait (phase 19)
-- `--skip-perses-check` — Skip COO/Perses dashboard verification (also skips the 21b Perses stat-panel check)
+- `--skip-perses-check` — Skip COO/Perses dashboard verification (also skips the 21b Perses stat-panel check; the monitoring UIPlugin ACM block, ACM-48605, is still checked)
 - `--yes` / `-y` — Auto-confirm destructive phases (13, 14, 15)
 - `mco` or `mcoa` — Force testing a specific mode (default: auto-detect)
 
@@ -93,6 +93,7 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 9c | Disable both (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9d | Re-enable both (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9e | NamespaceBinding change (MCOA) | `--mode-switch` | 2.17, 5.0 |
+| 9f | Non-OpenShift vendor (MCOA) | — (in the 5.0 default set) | **5.0+** |
 | 10a | ConfigMap propagation (MCOA) | `--mode-switch`, yq v4 | 2.17, 5.0 |
 | 10b | Evaluation interval propagation (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
 | 10c | Evaluation interval validation/write-back (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
@@ -152,6 +153,13 @@ If the script fails or a phase reports FAIL:
    - `@ end() not honored` / `1-week @ end() path check …` — the hub query path (query-frontend / query engine) does not evaluate `@ end()` as Perses needs. Report it; do not retry.
    - `control: the pre-fix query shows no data …` — the range did not cover the VM's running period, so the check proved nothing. Check hub metrics for `fedora-vm-2` before the stop.
 
+11. **Phase 9f (non-OpenShift vendor)**:
+   - `MCOA metrics collection is on …` (warning) — the ACM-48483 rendering checks only catch a regression while MCOA platform and user-workload metrics collection are off; turn both off to cover it. The phase still runs.
+   - Skips name the reason: no qualifying spoke (set `RS_VENDOR_SPOKE`), a `mcoa-override-vendor` annotation rs-e2e did not set, the hub with the platform metrics UI on, or a spoke that MCOA ships COO resources to — the monitoring UIPlugin, and the COO install itself when MCOA made it (`RS_VENDOR_ALLOW_COO_CHURN=true` allows it).
+   - `Could not read the MCOA ManagedClusterAddOn on: …` (failure) — an API or RBAC error while picking the spoke; it is not treated as an unhealthy addon.
+   - `0 can mean the right-sizing placements do not select …` — the spoke gets no RS rules, so there is no baseline; name a spoke the placements select in `RS_VENDOR_SPOKE`.
+   - A killed run (SIGKILL) leaves the override on its spoke; the next 9f run lifts every override labelled `rs-e2e-vendor-trigger` first, then waits up to `TIMEOUT_MCA_RECOVERY` for those addons to recover. To lift one by hand, remove the annotation and the label in one `oc patch managedcluster <name> --type=merge`.
+
 ## Environment variables
 
 Timeouts (set in `bin/rs-e2e` or `config.sh`):
@@ -165,6 +173,11 @@ Timeouts (set in `bin/rs-e2e` or `config.sh`):
 - `RS_PROFILE_CPU_TEST` — JSON CPU profile list used by phase 10p (default: `["P90","P95"]`)
 - `RS_PROFILE_MEMORY_TEST` — JSON memory profile list used by phase 10p (default: `["Max OverAll","P99"]`)
 - `TIMEOUT_PERSES_DASHBOARD` — Seconds to wait for Perses dashboard convergence (default: 300)
+- `TIMEOUT_UIPLUGIN_ACM` — Seconds to wait for the monitoring UIPlugin `acm` block to converge on ACM 5.0+; older hubs wait at most 10 s (default: 60, in `config.sh`)
+- `TIMEOUT_VENDOR_RERENDER` — Seconds to wait for MCOA to re-render after phase 9f sets or lifts the vendor override (default: 120, in `config.sh`)
+- `TIMEOUT_MCA_AVAILABLE` — Seconds phase 9f waits for the work agent to apply the current ManifestWorks (baseline and override) and, under the override, for the addon to turn available (default: 120, in `config.sh`)
+- `TIMEOUT_MCA_STABLE` — Seconds the addon must stay available to count as available in phase 9f; the baseline RS PrometheusRule count must hold as long (default: 30, in `config.sh`)
+- `TIMEOUT_MCA_RECOVERY` — Seconds to wait for the addon to recover after phase 9f lifts the override, to be available for the baseline, and to recover on a cluster whose leftover override was just lifted (default: 300, in `config.sh`)
 - `TIMEOUT_COO_INSTALL` — Seconds to wait for COO installation before checking Perses (default: 120, in `config.sh`)
 - `TIMEOUT_MW_STUCK` — Seconds before a deleting ManifestWork is considered stuck (default: 120, in `config.sh`)
 - `TIMEOUT_MCO_READY` — Seconds to wait for MCO readiness in pre-flight (default: 300, in `config.sh`)
@@ -172,6 +185,14 @@ Timeouts (set in `bin/rs-e2e` or `config.sh`):
 - `TIMEOUT_RS_CLEANUP` — Seconds to wait for RS resource cleanup verification (default: 60, in `config.sh`)
 - `TIMEOUT_METRICS_WAIT` — Seconds to wait for Thanos metrics ingestion in phase 19 (default: 1200, in `config.sh`)
 - `TIMEOUT_VM_BOOT` — Seconds to wait for VM workload boot in data-plane phases (default: 600, in `config.sh`)
+
+Phase 9f and the UIPlugin check (set in `config.sh`):
+
+- `RS_VENDOR_OVERRIDE_VALUE` — Vendor written to `mcoa-override-vendor`; must not be empty or `OpenShift` (default: `AKS`)
+- `RS_VENDOR_SPOKE` — ManagedCluster to override (a ManagedCluster name, not a kube context). Empty picks the first available OpenShift spoke whose MCOA addon is available (default: empty)
+- `RS_VENDOR_ALLOW_LOCAL_CLUSTER` — Let phase 9f override the hub (the ManagedCluster labelled `local-cluster=true`) when it is named in `RS_VENDOR_SPOKE` or no spoke qualifies; on 5.0 this also withdraws the hub's UIPlugin, Perses dashboards and MCOA-installed COO while the override holds (default: `false`)
+- `RS_VENDOR_ALLOW_COO_CHURN` — Let phase 9f override a spoke that MCOA ships COO resources to (the monitoring UIPlugin, and the COO install itself when MCOA made it); the override removes them and the lift recreates them (default: `false`)
+- `RS_UIPLUGIN_NAME`, `RS_UIPLUGIN_ALERTMANAGER_URL`, `RS_UIPLUGIN_THANOS_URL` — UIPlugin name and the expected `acm` endpoints; MCOA writes them as literals, so change them only to test a build that changes them
 
 Data-plane workload namespaces (set in `config.sh`):
 

@@ -132,10 +132,11 @@ class ProfileTests(unittest.TestCase):
             "labelSelector": {"matchExpressions": [{"key": "target", "operator": "In", "values": ["namespace"]}]},
             "claimSelector": {"matchExpressions": [{"key": "region", "operator": "In", "values": ["west"]}]}}}]}}
         source = (ROOT / "bin/rs-e2e").read_text()
-        # The assignment may prefix a shared jq fragment as a double-quoted
-        # variable reference (e.g. "$MCOA_VENDOR_JQ") before the single-quoted
-        # body; tolerate both that and the plain literal form, and bring in
-        # the referenced variable's own assignment so it's defined at runtime.
+        # The assignment may start with a double-quoted variable reference
+        # ("$MCOA_VENDOR_JQ") before the single-quoted body, or with the body
+        # alone; the regex accepts both. MCOA_VENDOR_JQ is the only fragment
+        # used today, so its assignment is always defined first; a new
+        # fragment would need adding here too.
         vendor_jq = re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", source, re.M | re.S).group()
         assignment = re.search(r'^MCOA_RS_TARGETS_JQ=(?:"\$\w+")?\'.*?^\'\n', source, re.M | re.S).group()
         script = (vendor_jq + assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +

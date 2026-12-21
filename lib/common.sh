@@ -764,6 +764,9 @@ rs_profile_rules_match() {
 }
 
 release_is_50()  { [[ "$RS_RELEASE" == "5.0"  ]]; }
+# Any ACM 5.x hub. They are MCOA-only, with no MCO mode to switch to. An
+# auto-detected 5.x hub is "5.0"; only an explicit --release 5.1 gives "5.1".
+release_is_5x()  { [[ "$RS_RELEASE" == 5.* ]]; }
 release_is_217() { [[ "$RS_RELEASE" == "2.17" ]]; }
 release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }
 

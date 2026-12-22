@@ -2122,6 +2122,19 @@ count_mw_prometheusrules() {
     return $MW_PR_ERRORS
 }
 
+# Quiet check for wait_until: true when count_mw_prometheusrules would find
+# nothing wrong — no cluster failed and, when no rules are expected, none are
+# left. A toggle can catch MCOA replacing an addon ManifestWork (the old one
+# terminating, the new one seconds behind), which one read would report as stuck.
+# Args: expect_zero ("true" when no rules are expected anywhere).
+# Globals: sets the MW_PR_* counters, as count_mw_prometheusrules does.
+# Returns: 0 settled; 1 not yet.
+mw_prometheusrules_settled() {
+    local expect_zero="${1:-false}"
+    count_mw_prometheusrules "$expect_zero" >/dev/null 2>&1 || return 1
+    [[ "$expect_zero" != "true" || $MW_PR_COUNT -eq 0 ]]
+}
+
 verify_all_rs_resources_exist() {
     local mode="$1"
     local errors=0
@@ -2140,6 +2153,8 @@ verify_all_rs_resources_exist() {
 
     if [[ "$mode" == "mcoa" ]]; then
         log_substep "Checking ManifestWork PrometheusRules"
+        wait_until "$TIMEOUT_E2E_RECONCILE" 10 "ManifestWork PrometheusRules" \
+            mw_prometheusrules_settled || true
         count_mw_prometheusrules || ((errors += MW_PR_ERRORS)) || true
         if [[ $MW_PR_COUNT -eq 0 && $MW_PR_ERRORS -eq 0 ]]; then
             log_error "  ManifestWorks: 0 RS PrometheusRules (expected > 0)"
@@ -2173,6 +2188,8 @@ verify_all_rs_resources_deleted() {
 
     if [[ "$mode" == "mcoa" || "$mode" == "uninstall" ]]; then
         log_substep "Checking ManifestWork PrometheusRules"
+        wait_until "$TIMEOUT_E2E_RECONCILE" 10 "ManifestWork PrometheusRules removal" \
+            mw_prometheusrules_settled true || true
         count_mw_prometheusrules "true" || true
         if [[ $MW_PR_COUNT -gt 0 ]]; then
             log_error "  ManifestWorks: $MW_PR_COUNT RS PrometheusRule(s) remain"

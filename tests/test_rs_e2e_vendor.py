@@ -27,7 +27,8 @@ FUNCTIONS = [
     "mcoa_mw_feedback_has", "mcoa_mw_feedback_lacks",
     "mcoa_mca_available", "mcoa_mca_is_available", "mcoa_mca_stably_available", "mcoa_mca_message",
     "mcoa_adc_flag", "summary_count", "assert_count_dropped", "assert_summary_dropped",
-    "count_mw_prometheusrules",
+    "count_mw_prometheusrules", "mw_prometheusrules_settled",
+    "verify_all_rs_resources_exist", "verify_all_rs_resources_deleted",
     "vendor_override_leftover", "vendor_override_patch", "set_vendor_override",
     "lift_vendor_override", "lift_leftover_vendor_overrides", "restore_vendor_override",
     "uiplugin_crd_read", "uiplugin_read", "uiplugin_acm_settled",
@@ -785,10 +786,86 @@ class VendorTests(Harness):
         self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 errors=1 missing=1 count=0")
         self.assertNotIn("could not read", result.stdout + result.stderr)
 
+    def test_rules_settled_is_quiet_and_honours_expect_zero(self):
+        """The wait_until check logs nothing, and rules left over are unsettled
+        only when none are expected."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp")]})
+        self.put("mw_ocp.json", manifestworks(render(openshift=True)))
+        script = 'rc=0; mw_prometheusrules_settled $E || rc=$?; echo "rc=$rc"'
+        for expect_zero, rc in (("", "rc=0"), ("false", "rc=0"), ("true", "rc=1")):
+            with self.subTest(expect_zero=expect_zero):
+                result = self.bash(script, E=expect_zero)
+                self.assertEqual((result.stdout.strip(), result.stderr), (rc, ""))
+
+    def test_a_rule_check_waits_out_a_manifestwork_being_replaced(self):
+        """Live on f062b15, phase 9d read the hub's addon ManifestWork during the
+        13 s MCOA took to replace it, and failed it as stuck terminating. The
+        check now waits for the count to settle; only a ManifestWork that stays
+        terminating is stuck, and it is reported once."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp")]})
+        self.put("mw_ocp.json", manifestworks(render(openshift=True), deleting=True))
+        self.put("mw_new.json", manifestworks(render(openshift=True)))
+        script = '''
+            assert_exists() { :; }
+            n=0
+            sleep() {
+                n=$((n + 1))
+                if [[ -n "${SWAP_AFTER:-}" ]] && (( n >= SWAP_AFTER )); then
+                    cp "$FAKE/mw_new.json" "$FAKE/mw_ocp.json"
+                fi
+            }
+            rc=0; verify_all_rs_resources_exist mcoa || rc=$?
+            echo "rc=$rc sleeps=$n"
+        '''
+        result = self.bash(script, SWAP_AFTER="2")
+        log = result.stdout + result.stderr
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 sleeps=2", log)
+        self.assertIn("ocp: 2 RS PrometheusRule(s)", log)
+        self.assertNotIn("terminating", log)
+
+        self.put("mw_ocp.json", manifestworks(render(openshift=True), deleting=True))
+        result = self.bash(script)
+        log = result.stdout + result.stderr
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=2 sleeps=9", log)
+        self.assertEqual(log.count("stuck terminating"), 1, log)
+
+    def test_a_removal_check_waits_for_the_rules_to_go(self):
+        """After a disable or an uninstall, rules MCOA has not removed yet are
+        waited for; only rules that stay are reported as remaining."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp")]})
+        no_rules = [m for m in render(openshift=True) if m["kind"] != "PrometheusRule"]
+        self.put("mw_new.json", manifestworks(no_rules))
+        script = '''
+            assert_not_exists() { :; }
+            n=0
+            sleep() {
+                n=$((n + 1))
+                if [[ -n "${SWAP_AFTER:-}" ]] && (( n >= SWAP_AFTER )); then
+                    cp "$FAKE/mw_new.json" "$FAKE/mw_ocp.json"
+                fi
+            }
+            rc=0; verify_all_rs_resources_deleted "$MODE" || rc=$?
+            echo "rc=$rc sleeps=$n"
+        '''
+        for mode in ("mcoa", "uninstall"):
+            with self.subTest(mode=mode):
+                self.put("mw_ocp.json", manifestworks(render(openshift=True)))
+                result = self.bash(script, MODE=mode, SWAP_AFTER="1")
+                log = result.stdout + result.stderr
+                self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 sleeps=1", log)
+                self.assertIn("ocp: 0 RS PrometheusRules (clean)", log)
+
+                self.put("mw_ocp.json", manifestworks(render(openshift=True)))
+                result = self.bash(script, MODE=mode)
+                log = result.stdout + result.stderr
+                self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 sleeps=9", log)
+                self.assertIn("ManifestWorks: 2 RS PrometheusRule(s) remain", log)
+
     def test_every_rule_count_caller_acts_on_its_errors(self):
         """No caller of count_mw_prometheusrules may drop MW_PR_ERRORS: one that
         expects rules adds them to its errors (phase 9e less the clusters it only
-        warns about), and one that expects none fails on them."""
+        warns about), one that expects none fails on them, and the quiet settle
+        check returns 1 on them."""
         lines = SOURCE.splitlines()
         calls = [(i, line.strip()) for i, line in enumerate(lines)
                  if re.match(r"\s+count_mw_prometheusrules\b", line)]
@@ -799,7 +876,7 @@ class VendorTests(Harness):
                     self.assertIn("elif [[ $MW_PR_ERRORS -gt 0 ]]", "\n".join(lines[i:i + 6]))
                 else:
                     self.assertRegex(
-                        line, r"\|\| \(\(errors \+= MW_PR_ERRORS( - MW_PR_MISSING)?\)\) \|\| true$")
+                        line, r"\|\| (\(\(errors \+= MW_PR_ERRORS( - MW_PR_MISSING)?\)\) \|\| true|return 1)$")
 
     def test_mode_helpers_never_switch_on_5x(self):
         script = 'echo "$(get_current_mode)"; ensure_mode mcoa; ensure_mode mco; echo "mode=$CURRENT_MODE"'

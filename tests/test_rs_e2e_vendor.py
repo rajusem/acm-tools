@@ -33,6 +33,8 @@ FUNCTIONS = [
     "uiplugin_crd_read", "uiplugin_read", "uiplugin_acm_settled",
     "uiplugin_acm_fail", "verify_uiplugin_acm_config", "verify_perses_dashboards",
     "assert_bind_unproxied", "pick_vendor_spoke", "phase_9f",
+    "vendor_not_covered", "lift_vendor_override_or_stop",
+    "format_duration", "record_result", "phase_selected", "run_phase",
 ]
 
 # A fake kubectl. Fixtures live in $FAKE:
@@ -43,9 +45,13 @@ FUNCTIONS = [
 #                n-th read, uiplugin.<n>.fail to fail it).
 # A file named fail_<verb>_<kind> makes that call fail; fail_mc_list_json fails
 # only the whole-list JSON read of ManagedClusters (names still list).
+# In namespace <ns>: fail_mw_list_<ns> fails the ManifestWork list,
+# fail_mw_get_<ns> fails the read of one ManifestWork, bad_mw_<ns> serves it as
+# invalid JSON, and gone_mw_<ns> makes it NotFound (empty output and success
+# under --ignore-not-found, as kubectl does).
 # sticky_patch makes every ManagedCluster patch a silent no-op (the API accepts
 # it, nothing changes); sticky_lift does that only to patches that remove the
-# override annotation.
+# override annotation, and sticky_lift_once only to the first such patch.
 FAKE_KUBE = r'''
 MERGE_JQ='
 def mp($p):
@@ -69,8 +75,15 @@ fake_kube() {
     if [[ -n "$ns" && -e "$FAKE/mw_$ns.json" ]]; then mw="$FAKE/mw_$ns.json"; fi
     case "$verb $kind" in
         "get manifestwork.work.open-cluster-management.io/"*)
-            jq --arg n "${kind#*/}" '.items[] | select(.metadata.name == $n)' "$mw" ;;
+            [[ -e "$FAKE/fail_mw_get_$ns" ]] && return 1
+            if [[ -e "$FAKE/bad_mw_$ns" ]]; then echo '{not json'; return 0; fi
+            if [[ ! -e "$FAKE/gone_mw_$ns" ]] &&
+                    jq -e --arg n "${kind#*/}" '.items[] | select(.metadata.name == $n)' "$mw"; then
+                return 0
+            fi
+            [[ " $* " == *" --ignore-not-found "* ]] ;;
         "get manifestwork")
+            [[ -e "$FAKE/fail_mw_list_$ns" ]] && return 1
             if [[ " $* " == *" -o name "* ]]; then
                 jq -r '.items[] | "manifestwork.work.open-cluster-management.io/" + .metadata.name' "$mw"
             else
@@ -90,8 +103,10 @@ fake_kube() {
             fi ;;
         "patch managedcluster")
             [[ -e "$FAKE/sticky_patch" ]] && return 0
-            if [[ -e "$FAKE/sticky_lift" ]] && jq -e '.metadata.annotations | has("mcoa-override-vendor") and
+            if [[ -e "$FAKE/sticky_lift" || -e "$FAKE/sticky_lift_once" ]] &&
+                    jq -e '.metadata.annotations | has("mcoa-override-vendor") and
                     .["mcoa-override-vendor"] == null' <<< "$patch" >/dev/null; then
+                rm -f "$FAKE/sticky_lift_once"
                 return 0
             fi
             if [[ -e "$FAKE/mcs.json" ]]; then
@@ -193,7 +208,11 @@ def constants():
     out = [re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", SOURCE, re.M | re.S).group()]
     for name in ("MCOA_VENDOR_OVERRIDE_ANNOTATION", "VENDOR_TRIGGER_LABEL", "MCOA_RULES_LAST",
                  "MCOA_RULES_SINCE", "VENDOR_LIFTED", "MCA_AVAILABLE_SINCE", "UIPLUGIN_CRD_NAME", "UIPLUGIN_JSON", "E2E_VENDOR_OVERRIDE_CLUSTER",
-                 "VENDOR_PICK_NAME", "VENDOR_PICK_IS_HUB", "VENDOR_PICK_REASON"):
+                 "VENDOR_PICK_NAME", "VENDOR_PICK_IS_HUB", "VENDOR_PICK_REASON",
+                 "E2E_STOP_REASON", "VENDOR_NOT_COVERED", "SELECTED_PHASES", "PHASE_FAIL_REASON",
+                 "PHASE_SKIP_REASON", "PHASE_PASS_NOTE", "MW_PR_COUNT", "MW_PR_ERRORS", "MW_PR_MISSING",
+                 "RESULT_IDS", "RESULT_NAMES", "RESULT_STATUSES", "RESULT_NOTES", "RESULT_DURATIONS",
+                 "TOTAL_PASS", "TOTAL_FAIL", "TOTAL_SKIP"):
         out.append(re.search(r"^" + name + r"=.*$", SOURCE, re.M).group())
     return "\n".join(out) + "\n"
 
@@ -726,6 +745,62 @@ class VendorTests(Harness):
         result = self.bash(script, E="true")
         self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 errors=0")
 
+    def test_an_unreadable_manifestwork_is_an_error_not_zero_rules(self):
+        """A ManifestWork list or read that fails, or JSON that does not parse,
+        fails its cluster whatever the caller expects. It used to count as 0
+        rules, which a caller expecting none passed as "clean"."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp"),
+                                        managedcluster({"vendor": "AKS"}, name="aks")]})
+        self.put("mw_ocp.json", manifestworks(render(openshift=True)))
+        self.put("mw_aks.json", manifestworks(render(openshift=False)))
+        script = 'rc=0; count_mw_prometheusrules "$E" || rc=$?; ' \
+                 'echo "rc=$rc errors=$MW_PR_ERRORS missing=$MW_PR_MISSING count=$MW_PR_COUNT"'
+        cases = (("fail_mw_list_ocp", "ocp: could not list ManifestWorks"),
+                 ("fail_mw_get_ocp", "ocp: could not read manifestwork"),
+                 ("bad_mw_ocp", "ocp: could not parse manifestwork"))
+        for flag, message in cases:
+            for expect_zero in ("false", "true"):
+                with self.subTest(flag=flag, expect_zero=expect_zero):
+                    self.flag(flag)
+                    result = self.bash(script, E=expect_zero)
+                    (self.fake / flag).unlink()
+                    log = result.stdout + result.stderr
+                    self.assertEqual(result.stdout.strip().splitlines()[-1],
+                                     "rc=1 errors=1 missing=0 count=0", log)
+                    self.assertIn(message, log)
+                    self.assertNotIn("ocp: 0 RS PrometheusRules", log)
+                    self.assertIn("aks: 0 RS PrometheusRules (non-OpenShift vendor)", log)
+
+    def test_a_manifestwork_deleted_mid_count_is_gone_not_unreadable(self):
+        """NotFound between the list and the read is an absent ManifestWork."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp")]})
+        self.put("mw_ocp.json", manifestworks(render(openshift=True)))
+        self.flag("gone_mw_ocp")
+        script = 'rc=0; count_mw_prometheusrules "$E" || rc=$?; ' \
+                 'echo "rc=$rc errors=$MW_PR_ERRORS missing=$MW_PR_MISSING count=$MW_PR_COUNT"'
+        result = self.bash(script, E="true")
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 errors=0 missing=0 count=0")
+        self.assertIn("ocp: 0 RS PrometheusRules (clean)", result.stdout + result.stderr)
+        result = self.bash(script, E="false")
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 errors=1 missing=1 count=0")
+        self.assertNotIn("could not read", result.stdout + result.stderr)
+
+    def test_every_rule_count_caller_acts_on_its_errors(self):
+        """No caller of count_mw_prometheusrules may drop MW_PR_ERRORS: one that
+        expects rules adds them to its errors (phase 9e less the clusters it only
+        warns about), and one that expects none fails on them."""
+        lines = SOURCE.splitlines()
+        calls = [(i, line.strip()) for i, line in enumerate(lines)
+                 if re.match(r"\s+count_mw_prometheusrules\b", line)]
+        self.assertGreaterEqual(len(calls), 9)
+        for i, line in calls:
+            with self.subTest(line=i + 1):
+                if line.startswith('count_mw_prometheusrules "true"'):
+                    self.assertIn("elif [[ $MW_PR_ERRORS -gt 0 ]]", "\n".join(lines[i:i + 6]))
+                else:
+                    self.assertRegex(
+                        line, r"\|\| \(\(errors \+= MW_PR_ERRORS( - MW_PR_MISSING)?\)\) \|\| true$")
+
     def test_mode_helpers_never_switch_on_5x(self):
         script = 'echo "$(get_current_mode)"; ensure_mode mcoa; ensure_mode mco; echo "mode=$CURRENT_MODE"'
         for release in ("5.0", "5.1"):
@@ -890,18 +965,47 @@ class VendorTests(Harness):
         self.assertNotIn("COO CHECKED", result.stdout)
 
 
+class RunPhaseTests(Harness):
+    """run_phase after phase 9f has stopped the run."""
+
+    def test_a_stop_reason_skips_every_later_phase(self):
+        script = (
+            'ran() { echo "ran $1" >> "$FAKE/calls"; }\n'
+            'phase_a() { ran a; }\n'
+            'phase_b() { ran b; E2E_STOP_REASON="phase 9f could not lift the vendor override from spoke"; '
+            'return 1; }\n'
+            'phase_c() { ran c; }\n'
+            'SELECTED_PHASES="9,10a"\n'
+            'run_phase "9e" "A" phase_a; run_phase "9f" "B" phase_b\n'
+            'run_phase "10a" "C" phase_c; run_phase "10b" "D" phase_c\n'
+            'for i in "${!RESULT_IDS[@]}"; do '
+            'echo "${RESULT_IDS[$i]}|${RESULT_STATUSES[$i]}|${RESULT_NOTES[$i]}"; done\n'
+            'echo "pass=$TOTAL_PASS fail=$TOTAL_FAIL skip=$TOTAL_SKIP"\n')
+        lines = self.out(script).splitlines()
+        self.assertEqual(lines[-5:], [
+            "9e|PASS|",
+            "9f|FAIL|unknown",
+            "10a|SKIP|not run: phase 9f could not lift the vendor override from spoke",
+            "10b|SKIP|not selected",
+            "pass=1 fail=1 skip=2",
+        ])
+        self.assertEqual(self.calls(), ["ran a", "ran b"])
+
+
 class PhaseTests(Harness):
     """phase_9f end to end, against a simulated ACM 5.0 MCOA."""
 
     extra = SIM
     script = 'rc=0; phase_9f || rc=$?; ' \
-             'echo "RC=$rc|${PHASE_SKIP_REASON:-}|${PHASE_FAIL_REASON:-}|$E2E_VENDOR_OVERRIDE_CLUSTER"'
+             'echo "RC=$rc|${PHASE_SKIP_REASON:-}|${PHASE_FAIL_REASON:-}|$E2E_VENDOR_OVERRIDE_CLUSTER' \
+             '|${PHASE_PASS_NOTE:-}|${E2E_STOP_REASON:-}"'
 
     def setUp(self):
         super().setUp()
         self.env["TIMEOUT_E2E_RECONCILE"] = "90"
         self.cluster_list = [managedcluster(HUB, name="local-cluster"), managedcluster(OCP, name="spoke")]
         self.ocp = render(openshift=True)
+        self.ocp_feedback = ("availableReplicas", "ruleName")
         self.nonocp = render(openshift=False)
         self.adc = adc()
         self.mca_ocp = addon()
@@ -909,7 +1013,7 @@ class PhaseTests(Harness):
 
     def run_phase(self, **env):
         self.put("mcs.json", {"items": self.cluster_list})
-        self.put("mw_ocp.json", manifestworks(self.ocp, feedback=("availableReplicas", "ruleName")))
+        self.put("mw_ocp.json", manifestworks(self.ocp, feedback=self.ocp_feedback))
         self.put("mw_nonocp.json", manifestworks(self.nonocp, feedback=("availableReplicas",)))
         if not (self.fake / "mw.json").exists():
             self.put("mw.json", self.get("mw_ocp.json"))
@@ -922,7 +1026,7 @@ class PhaseTests(Harness):
             self.put("mca_spoke.json", self.mca_ocp)
         result = self.bash(self.script, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        rc, skip, fail, self.sentinel = result.stdout.strip().splitlines()[-1].split("|")
+        rc, skip, fail, self.sentinel, self.note, self.stop = result.stdout.strip().splitlines()[-1].split("|")
         return rc, skip, fail, result.stdout + result.stderr
 
     def assert_spoke_clean(self):
@@ -942,6 +1046,7 @@ class PhaseTests(Harness):
         self.assertEqual([c for c in self.calls() if c.startswith("render")], ["render nonocp", "render ocp"])
         self.assertIn("patch_rs_features true true", self.calls())
         self.assertNotIn("metrics collection is", log)
+        self.assertEqual((self.note, self.stop), ("", ""))
         self.assert_spoke_clean()
 
     def test_a_build_without_the_rendering_fix_fails(self):
@@ -961,14 +1066,39 @@ class PhaseTests(Harness):
         self.assert_spoke_clean()
 
     def test_metrics_collection_on_is_flagged_as_not_covering_acm_48483(self):
+        """A pass that did not cover the regression says so in the summary too."""
         self.adc = adc(platformMetricsCollection="prometheusagents.v1alpha1.monitoring.rhobs")
         rc, _, fail, log = self.run_phase()
         self.assertEqual(rc, "RC=0", fail)
         self.assertIn("metrics collection is on", log)
+        self.assertEqual(self.note, "not covered: ACM-48483 rendering (MCOA metrics collection on)")
         self.adc = "{not json"
         rc, _, fail, log = self.run_phase()
         self.assertEqual(rc, "RC=0", fail)
         self.assertIn("metrics collection is unreadable", log)
+        self.assertEqual(self.note, "not covered: ACM-48483 rendering (MCOA metrics collection unreadable)")
+
+    def test_the_pass_note_is_per_run(self):
+        """A second run in the same shell does not inherit the first run's gaps."""
+        self.adc = adc(platformMetricsCollection="prometheusagents.v1alpha1.monitoring.rhobs")
+        self.script = ('phase_9f >/dev/null 2>&1 || true\n'
+                       'echo \'{"spec": {"customizedVariables": []}}\' > "$FAKE/adc.json"\n'
+                       'PHASE_PASS_NOTE=""\n') + PhaseTests.script
+        rc, _, fail, log = self.run_phase()
+        self.assertEqual(rc, "RC=0", fail + "\n" + log)
+        self.assertEqual(self.note, "")
+
+    def test_every_uncovered_check_is_in_the_pass_note(self):
+        """A baseline without ruleName feedback or EMO metrics pieces passes, and
+        the note lists each check it could not cover."""
+        self.ocp_feedback = ("availableReplicas",)
+        self.ocp = [m for m in render(openshift=True) if m["kind"] not in ("ClusterRole", "ClusterRoleBinding")]
+        rc, _, fail, log = self.run_phase()
+        self.assertEqual(rc, "RC=0", fail + "\n" + log)
+        self.assertTrue(self.note.startswith("not covered: "), self.note)
+        self.assertIn("metrics ClusterRole/Bindings (none in the OpenShift baseline)", self.note)
+        self.assertIn("ACM-48626 unrendered-rule check (no ruleName feedback on OpenShift)", self.note)
+        self.assertNotIn("ACM-48483 rendering", self.note)
 
     def test_a_spoke_with_mcoa_coo_resources_is_skipped(self):
         self.ocp = render(openshift=True, coo=True)
@@ -1033,16 +1163,28 @@ class PhaseTests(Harness):
         rc, _, fail, _ = self.run_phase()
         self.assertEqual(rc, "RC=1")
         self.assertIn("Could not set annotation", fail)
-        self.assertEqual(self.sentinel, "")
+        self.assertEqual((self.sentinel, self.stop), ("", ""))
         self.assert_spoke_clean()
 
-    def test_a_failed_lift_fails_and_leaves_the_sentinel_for_exit(self):
+    def test_a_failed_lift_stops_the_run_and_leaves_the_sentinel_for_exit(self):
         self.flag("sticky_lift")
         rc, _, fail, log = self.run_phase()
         self.assertEqual(rc, "RC=1", log)
-        self.assertIn("Could not lift the vendor override from spoke", fail)
+        self.assertIn("Could not lift the vendor override from spoke after 3 attempts", fail)
+        self.assertEqual(self.stop, "phase 9f could not lift the vendor override from spoke")
+        self.assertIn("Skipping every later phase", log)
         self.assertEqual(self.sentinel, "spoke")
         self.assertEqual(self.cluster("spoke")["metadata"]["annotations"].get(OVERRIDE), "AKS")
+        lifts = [w for w in self.writes() if '"mcoa-override-vendor":null' in w]
+        self.assertEqual(len(lifts), 3)
+
+    def test_a_lift_that_fails_once_is_retried(self):
+        self.flag("sticky_lift_once")
+        rc, _, fail, log = self.run_phase()
+        self.assertEqual(rc, "RC=0", fail + "\n" + log)
+        self.assertEqual((self.sentinel, self.stop), ("", ""))
+        self.assertEqual(len([w for w in self.writes() if '"mcoa-override-vendor":null' in w]), 2)
+        self.assert_spoke_clean()
 
     def test_a_foreign_override_is_left_alone(self):
         self.cluster_list = [managedcluster(HUB, name="local-cluster"),

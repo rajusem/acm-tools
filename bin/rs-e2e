@@ -79,6 +79,8 @@ CURRENT_MODE=""
 FORCE_MODE=""
 INITIAL_SPEC_HASHES=""
 MW_PR_COUNT=0
+MW_PR_ERRORS=0
+MW_PR_MISSING=0
 RS_BINDING_TEST_NS="rs-binding-test"
 
 SKIP_UNINSTALL=false
@@ -314,6 +316,10 @@ run_phase() {
 
     if ! phase_selected "$id"; then
         record_result "$id" "$name" "SKIP" "not selected" 0
+        return 0
+    fi
+    if [[ -n "$E2E_STOP_REASON" ]]; then
+        record_result "$id" "$name" "SKIP" "not run: $E2E_STOP_REASON" 0
         return 0
     fi
 
@@ -1168,6 +1174,7 @@ summary_count() {
 # not covered rather than passed. A negative count means the summary could not
 # be read, which is a failure rather than an absence.
 # Args: baseline count, actual count, description for the log line.
+# Globals: appends to VENDOR_NOT_COVERED when not covered.
 # Returns: 0 gone (or not covered, with a warning); 1 still there or unreadable.
 assert_count_dropped() {
     local baseline="$1" actual="$2" what="$3"
@@ -1183,8 +1190,15 @@ assert_count_dropped() {
         log_success "  $what: 0 (OpenShift baseline $baseline)"
     else
         log_warn "  $what: 0, but the OpenShift baseline had none either — not covered by this run"
+        vendor_not_covered "$what (none in the OpenShift baseline)"
     fi
     return 0
+}
+
+# Record a check phase 9f could not cover (see VENDOR_NOT_COVERED).
+# Args: short description.
+vendor_not_covered() {
+    VENDOR_NOT_COVERED="${VENDOR_NOT_COVERED:+$VENDOR_NOT_COVERED; }$1"
 }
 
 # assert_count_dropped for one field of two mcoa_mw_vendor_summary documents.
@@ -2007,14 +2021,20 @@ verify_adc_delegation() {
 # clusters only (multicluster-observability-addon b21c48f5; a9090e45 on
 # release-2.17). Vendor is resolved the way MCOA resolves it, so the override
 # phase 9f applies is honoured here too.
+# A ManifestWork list or ManifestWork that cannot be read (or parsed) fails its
+# cluster: nothing was counted there, so no expectation was met. One deleted
+# between the list and the read is gone, not unreadable.
 # Args: expect_zero ("true" when the caller expects no rules anywhere).
-# Globals: sets MW_PR_COUNT (total rules) and MW_PR_ERRORS (failed clusters; 1
-#   with MW_PR_COUNT 0 when the ManagedClusters could not be listed).
+# Globals: sets MW_PR_COUNT (total rules), MW_PR_ERRORS (failed clusters; 1
+#   with MW_PR_COUNT 0 when the ManagedClusters could not be listed) and
+#   MW_PR_MISSING (the part of MW_PR_ERRORS that is an OpenShift cluster with no
+#   rules while some were expected, which a caller may tolerate).
 # Returns: MW_PR_ERRORS (0 when every cluster met its expectation).
 count_mw_prometheusrules() {
     local expect_zero="${1:-false}"
     MW_PR_COUNT=0
     MW_PR_ERRORS=0
+    MW_PR_MISSING=0
     local mc_list ocp_set ocp_names vendor_known=true
     if ! mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
             --request-timeout=20s 2>/dev/null); then
@@ -2040,12 +2060,23 @@ count_mw_prometheusrules() {
             is_ocp=false
             mc_expect_zero=true
         fi
-        local count=0
-        for mw in $($KUBE_CLI get manifestwork -n "$mc" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
+        local count=0 unread=false mw_names
+        if ! mw_names=$($KUBE_CLI get manifestwork -n "$mc" -o name --request-timeout=20s 2>/dev/null); then
+            log_error "    $mc: could not list ManifestWorks — RS PrometheusRules not counted"
+            ((MW_PR_ERRORS++)) || true
+            continue
+        fi
+        for mw in $(grep "$MCOA_MW_PATTERN" <<< "$mw_names" || true); do
             local mw_json
-            mw_json=$($KUBE_CLI get "$mw" -n "$mc" -o json 2>/dev/null || echo "{}")
+            if ! mw_json=$($KUBE_CLI get "$mw" -n "$mc" -o json --ignore-not-found \
+                    --request-timeout=20s 2>/dev/null); then
+                log_error "    $mc: could not read $mw — its RS PrometheusRules not counted"
+                unread=true
+                continue
+            fi
+            [[ -n "$mw_json" ]] || continue
             local deleting
-            deleting=$(echo "$mw_json" | jq -r '.metadata.deletionTimestamp // empty' 2>/dev/null)
+            deleting=$(jq -r '.metadata.deletionTimestamp // empty' <<< "$mw_json" 2>/dev/null || true)
             if [[ -n "$deleting" ]]; then
                 # The caller's expectation, not the per-cluster one: MCOA keeps
                 # its addon ManifestWork on a non-OpenShift cluster (only the
@@ -2059,13 +2090,19 @@ count_mw_prometheusrules() {
                 continue
             fi
             local c
-            c=$(echo "$mw_json" | \
-                jq '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | select(.metadata.name | test("acm-rs"))] | length' \
-                2>/dev/null || echo 0)
+            if ! c=$(jq '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") |
+                    select(.metadata.name | test("acm-rs"))] | length' <<< "$mw_json" 2>/dev/null) ||
+                    ! [[ "$c" =~ ^[0-9]+$ ]]; then
+                log_error "    $mc: could not parse $mw — its RS PrometheusRules not counted"
+                unread=true
+                continue
+            fi
             count=$((count + c))
         done
         MW_PR_COUNT=$((MW_PR_COUNT + count))
-        if [[ $count -gt 0 ]]; then
+        if [[ "$unread" == "true" ]]; then
+            ((MW_PR_ERRORS++)) || true
+        elif [[ $count -gt 0 ]]; then
             if [[ "$is_ocp" == "false" ]]; then
                 log_error "    $mc: $count RS PrometheusRule(s) on a non-OpenShift cluster (expected 0)"
                 ((MW_PR_ERRORS++)) || true
@@ -2079,6 +2116,7 @@ count_mw_prometheusrules() {
         else
             log_error "    $mc: 0 RS PrometheusRules"
             ((MW_PR_ERRORS++)) || true
+            ((MW_PR_MISSING++)) || true
         fi
     done
     return $MW_PR_ERRORS
@@ -2226,6 +2264,16 @@ E2E_STOPPED_VM=""
 # for that spoke for the rest of the run and beyond.
 E2E_VENDOR_OVERRIDE_CLUSTER=""
 
+# Set when the rest of the run must not go on (phase 9f could not lift its
+# vendor override): run_phase then records every later phase as SKIP with this
+# reason instead of running it against a cluster in an unknown state.
+E2E_STOP_REASON=""
+
+# What phase 9f could not cover on this hub, "; "-separated. The phase reports
+# it as its pass note, so a green 9f that did not exercise a fix says so in the
+# summary as well as in a log warning.
+VENDOR_NOT_COVERED=""
+
 # Which parts of the phase 9f vendor override a ManagedCluster still carries.
 # Args: cluster name.
 # Stdout: "annotation" and/or "label", space-separated; empty when clean.
@@ -2335,6 +2383,26 @@ restore_vendor_override() {
     E2E_VENDOR_OVERRIDE_CLUSTER=""
     log_info "Cleared the vendor override on $mc"
     return 0
+}
+
+# Lift the vendor override phase 9f set, trying up to 3 times 10 s apart: until
+# it is gone, MCOA treats the spoke as non-OpenShift, so no later phase may run
+# against it. When it stays on, sets E2E_STOP_REASON, so run_phase skips every
+# later phase; e2e_on_exit still retries the lift when the script ends.
+# Returns: 0 lifted (or nothing to lift); 1 still on.
+lift_vendor_override_or_stop() {
+    local mc="${E2E_VENDOR_OVERRIDE_CLUSTER:-}" attempt
+    for attempt in 1 2 3; do
+        if restore_vendor_override; then
+            return 0
+        fi
+        if [[ $attempt -lt 3 ]]; then
+            sleep 10
+        fi
+    done
+    E2E_STOP_REASON="phase 9f could not lift the vendor override from $mc"
+    log_error "Skipping every later phase: $E2E_STOP_REASON, so MCOA still treats it as non-OpenShift"
+    return 1
 }
 
 # Single EXIT handler. Lifts a vendor override phase 9f may still hold
@@ -4309,10 +4377,14 @@ phase_9e() {
     assert_not_exists policy rs-virt-prom-rules-policy "$GLOBAL_SET_NAMESPACE" || ((errors++)) || true
 
     log_substep "Verifying ManifestWork PrometheusRules unaffected"
-    count_mw_prometheusrules || true
+    # An OpenShift cluster with no rules does not fail this phase: MCOA may not
+    # have generated them (see the warning below). Every other error from the
+    # count does: an unreadable list or ManifestWork, rules on a non-OpenShift
+    # cluster, a ManifestWork stuck terminating.
+    count_mw_prometheusrules || ((errors += MW_PR_ERRORS - MW_PR_MISSING)) || true
     if [[ $MW_PR_COUNT -gt 0 ]]; then
         log_success "  ManifestWorks: $MW_PR_COUNT RS PrometheusRule(s) (unaffected)"
-    else
+    elif [[ $MW_PR_ERRORS -eq $MW_PR_MISSING ]]; then
         log_warn "  ManifestWorks: 0 RS PrometheusRules (MCOA may not have generated them — not a binding issue)"
     fi
 
@@ -4341,6 +4413,7 @@ phase_9e() {
 # bound 127.0.0.1. A summary without bind_addrs was not read, which is not the
 # same as "no argument".
 # Args: baseline summary, overridden summary (mcoa_mw_vendor_summary).
+# Globals: appends to VENDOR_NOT_COVERED when not covered.
 # Returns: 0 pass, or not covered (warned); 1 fail (logged).
 assert_bind_unproxied() {
     local bind_now bind_base
@@ -4357,6 +4430,7 @@ assert_bind_unproxied() {
     elif [[ -z "$bind_now" ]]; then
         log_warn "  metrics bind address: no --metrics-bind-address argument in either render" \
             "— not covered by this run"
+        vendor_not_covered "metrics bind address (argument in neither render)"
     elif [[ "$bind_now" == *"127.0.0.1"* ]]; then
         log_error "  metrics bind address: $bind_now (still bound for kube-rbac-proxy)"
         return 1
@@ -4365,6 +4439,7 @@ assert_bind_unproxied() {
     else
         log_warn "  metrics bind address: $bind_now, but the OpenShift baseline was" \
             "${bind_base:-unset} — not covered by this run"
+        vendor_not_covered "metrics bind address (OpenShift baseline not proxied)"
     fi
     return 0
 }
@@ -4547,7 +4622,9 @@ pick_vendor_spoke() {
 #   E2E_CAPTURED_FEATURES_SET (capture_rs_feature_state); sets the
 #   VENDOR_PICK_* globals (pick_vendor_spoke) and VENDOR_LIFTED
 #   (lift_leftover_vendor_overrides); resets MCOA_RULES_LAST,
-#   MCOA_RULES_SINCE and MCA_AVAILABLE_SINCE; sets CURRENT_MODE=mcoa.
+#   MCOA_RULES_SINCE and MCA_AVAILABLE_SINCE; sets CURRENT_MODE=mcoa; resets
+#   VENDOR_NOT_COVERED and, on a pass, puts what it lists in PHASE_PASS_NOTE;
+#   sets E2E_STOP_REASON when the override cannot be lifted.
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_9f() {
     if ! release_is_5x; then
@@ -4559,6 +4636,7 @@ phase_9f() {
         return 1
     fi
     local errors=0
+    VENDOR_NOT_COVERED=""
 
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }   # a no-op on 5.x
@@ -4691,6 +4769,7 @@ phase_9f() {
             "$MCOA_NAME): a build without the ACM-48483 fix (multicluster-observability-addon#737) drops the same" \
             "endpoint-monitoring-operator resources while collection is on, so the rendering checks below" \
             "do not cover that regression. Turn platform and user-workload metrics collection off to cover it"
+        vendor_not_covered "ACM-48483 rendering (MCOA metrics collection ${collection/unknown/unreadable})"
     fi
 
     log_substep "Ensuring both RS features enabled"
@@ -4748,7 +4827,7 @@ phase_9f() {
     # failure, or a Ctrl-C during it, is still lifted by e2e_on_exit.
     E2E_VENDOR_OVERRIDE_CLUSTER="$spoke_name"
     if ! set_vendor_override "$spoke_name" "$RS_VENDOR_OVERRIDE_VALUE"; then
-        restore_vendor_override || true
+        lift_vendor_override_or_stop || true
         PHASE_FAIL_REASON="Could not set annotation $MCOA_VENDOR_OVERRIDE_ANNOTATION and label $VENDOR_TRIGGER_LABEL on $spoke_name"
         return 1
     fi
@@ -4871,14 +4950,16 @@ phase_9f() {
             log_warn "  statusFeedback reports no ruleName, but the OpenShift baseline had none" \
                 "either — this build never reports ruleName, so the unrendered-rule half of" \
                 "ACM-48626 is not covered by this run"
+            vendor_not_covered "ACM-48626 unrendered-rule check (no ruleName feedback on OpenShift)"
         fi
     fi
 
     log_substep "Removing the vendor override from $spoke_name"
-    if ! restore_vendor_override; then
+    if ! lift_vendor_override_or_stop; then
         # Waiting for the OpenShift render would only burn the timeouts while
-        # the override still holds. e2e_on_exit retries the removal.
-        PHASE_FAIL_REASON="Could not lift the vendor override from $spoke_name (see the error above; e2e_on_exit retries)"
+        # the override still holds. The later phases are skipped, and
+        # e2e_on_exit retries the removal.
+        PHASE_FAIL_REASON="Could not lift the vendor override from $spoke_name after 3 attempts — later phases skipped (see the error above; e2e_on_exit retries)"
         return 1
     fi
 
@@ -4943,6 +5024,9 @@ phase_9f() {
     if [[ $errors -gt 0 ]]; then
         PHASE_FAIL_REASON="$errors assertion(s) failed during the non-OpenShift vendor override"
         return 1
+    fi
+    if [[ -n "$VENDOR_NOT_COVERED" ]]; then
+        PHASE_PASS_NOTE="not covered: $VENDOR_NOT_COVERED"
     fi
     return 0
 }

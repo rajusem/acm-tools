@@ -154,10 +154,11 @@ If the script fails or a phase reports FAIL:
    - `control: the pre-fix query shows no data …` — the range did not cover the VM's running period, so the check proved nothing. Check hub metrics for `fedora-vm-2` before the stop.
 
 11. **Phase 9f (non-OpenShift vendor)**:
-   - `MCOA metrics collection is on …` (warning) — the ACM-48483 rendering checks only catch a regression while MCOA platform and user-workload metrics collection are off; turn both off to cover it. The phase still runs.
-   - Skips name the reason: no qualifying spoke (set `RS_VENDOR_SPOKE`), a `mcoa-override-vendor` annotation rs-e2e did not set, the hub with the platform metrics UI on, or a spoke that MCOA ships COO resources to — the monitoring UIPlugin, and the COO install itself when MCOA made it (`RS_VENDOR_ALLOW_COO_CHURN=true` allows it).
+   - `MCOA metrics collection is on …` (warning) — the ACM-48483 rendering checks only catch a regression while MCOA platform and user-workload metrics collection are off; turn both off to cover it. The phase still runs, and its PASS line in the summary carries a `not covered: …` note (also listing any other check the run could not cover).
+   - Skips name the reason: no qualifying spoke (set `RS_VENDOR_SPOKE`; a hub-only lab skips by default, see `RS_VENDOR_ALLOW_LOCAL_CLUSTER`), a `mcoa-override-vendor` annotation rs-e2e did not set, the hub with the platform metrics UI on, or a spoke that MCOA ships COO resources to — the monitoring UIPlugin, and the COO install itself when MCOA made it (`RS_VENDOR_ALLOW_COO_CHURN=true` allows it).
    - `Could not read the MCOA ManagedClusterAddOn on: …` (failure) — an API or RBAC error while picking the spoke; it is not treated as an unhealthy addon.
    - `0 can mean the right-sizing placements do not select …` — the spoke gets no RS rules, so there is no baseline; name a spoke the placements select in `RS_VENDOR_SPOKE`.
+   - `Skipping every later phase: phase 9f could not lift the vendor override from …` (error) — the lift failed 3 times 10 s apart; every later phase is recorded as SKIP `not run: …`, and `e2e_on_exit` tries the lift again. If that also fails, lift it by hand (next bullet).
    - A killed run (SIGKILL) leaves the override on its spoke; the next 9f run lifts every override labelled `rs-e2e-vendor-trigger` first, then waits up to `TIMEOUT_MCA_RECOVERY` for those addons to recover. To lift one by hand, remove the annotation and the label in one `oc patch managedcluster <name> --type=merge`.
 
 ## Environment variables
@@ -190,7 +191,7 @@ Phase 9f and the UIPlugin check (set in `config.sh`):
 
 - `RS_VENDOR_OVERRIDE_VALUE` — Vendor written to `mcoa-override-vendor`; must not be empty or `OpenShift` (default: `AKS`)
 - `RS_VENDOR_SPOKE` — ManagedCluster to override (a ManagedCluster name, not a kube context). Empty picks the first available OpenShift spoke whose MCOA addon is available (default: empty)
-- `RS_VENDOR_ALLOW_LOCAL_CLUSTER` — Let phase 9f override the hub (the ManagedCluster labelled `local-cluster=true`) when it is named in `RS_VENDOR_SPOKE` or no spoke qualifies; on 5.0 this also withdraws the hub's UIPlugin, Perses dashboards and MCOA-installed COO while the override holds (default: `false`)
+- `RS_VENDOR_ALLOW_LOCAL_CLUSTER` — Let phase 9f override the hub (the ManagedCluster labelled `local-cluster=true`) when it is named in `RS_VENDOR_SPOKE` or no spoke qualifies; on 5.0 this also withdraws the hub's UIPlugin, Perses dashboards and MCOA-installed COO while the override holds. A hub-only lab (no spoke) skips 9f unless this is `true` (default: `false`)
 - `RS_VENDOR_ALLOW_COO_CHURN` — Let phase 9f override a spoke that MCOA ships COO resources to (the monitoring UIPlugin, and the COO install itself when MCOA made it); the override removes them and the lift recreates them (default: `false`)
 - `RS_UIPLUGIN_NAME`, `RS_UIPLUGIN_ALERTMANAGER_URL`, `RS_UIPLUGIN_THANOS_URL` — UIPlugin name and the expected `acm` endpoints; MCOA writes them as literals, so change them only to test a build that changes them
 

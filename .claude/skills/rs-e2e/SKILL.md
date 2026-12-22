@@ -10,10 +10,11 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 - `--build mco|mcoa|both` — Build, push, and apply custom image(s) before running tests
 - `--image-override` — Apply existing `image-override.json` without building
 - `--phases 0-3,5,9a` — Run specific phases (comma-separated, ranges OK)
+- `--percentile-profiles` — Run opt-in profile phase 10p only (unless `--phases` is also set). Cannot be combined with `--data-plane`
 - `--data-plane` — Include data-plane validation phases 17-22, including workload (20w) and pod (20p) metrics when the CRD has those fields
-- `--skip-vm` — Skip VM workload phases (18, 21)
+- `--skip-vm` — Skip VM workload phases (18, 21, 21a, 21b)
 - `--no-metrics-wait` — Skip the 20-minute metrics collection wait (phase 19)
-- `--skip-perses-check` — Skip COO/Perses dashboard verification
+- `--skip-perses-check` — Skip COO/Perses dashboard verification (also skips the 21b Perses stat-panel check)
 - `--yes` / `-y` — Auto-confirm destructive phases (13, 14, 15)
 - `mco` or `mcoa` — Force testing a specific mode (default: auto-detect)
 
@@ -33,6 +34,8 @@ Run `bin/rs-e2e` with the appropriate flags. The script is fully automated and h
 | Build both images then test | `bin/rs-e2e --build both --mode-switch` |
 | Deploy existing override then test | `bin/rs-e2e --image-override` |
 | Specific phases | `bin/rs-e2e --phases 0-3,5,9a` |
+| Evaluation interval checks | `bin/rs-e2e --phases 10b,10c,10d` |
+| Percentile profile checks | `bin/rs-e2e --percentile-profiles` |
 | Force MCOA mode | `bin/rs-e2e mcoa` |
 | Test 5.0 images on 2.17 cluster | `bin/rs-e2e --release 5.0 --skip-uninstall` |
 | Test 5.0 with data-plane + VMs | `bin/rs-e2e --release 5.0 --data-plane --yes` |
@@ -79,7 +82,7 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 2d | Re-enable all RS features (MCO) | — | 2.16, 2.17 |
 | 2e | NamespaceBinding change (MCO) | — | 2.16, 2.17 |
 | 3 | Spoke PrometheusRule validation (MCO) | — | 2.16, 2.17 |
-| 4 | ConfigMap propagation (MCO) | — | 2.16, 2.17 |
+| 4 | ConfigMap propagation (MCO) | yq v4 | 2.16, 2.17 |
 | 4a | ConfigMap coexistence (MCO+MCOA) | — | **2.17 only** |
 | 5 | MCO → MCOA switch + Perses dashboards | `--mode-switch` | **2.17 only** |
 | 6 | SpecHash freshness after ADC change | `--mode-switch` | 2.17, 5.0 |
@@ -91,7 +94,11 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 9d | Re-enable all RS features (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9e | NamespaceBinding change (MCOA) | `--mode-switch` | 2.17, 5.0 |
 | 9f | Workload/pod toggle (MCOA) | CRD has the fields | 2.17, 5.0 |
-| 10 | ConfigMap propagation (MCOA) | `--mode-switch` | 2.17, 5.0 |
+| 10a | ConfigMap propagation (MCOA) | `--mode-switch`, yq v4 | 2.17, 5.0 |
+| 10b | Evaluation interval propagation (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
+| 10c | Evaluation interval validation/write-back (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
+| 10d | Evaluation interval defaults/no-backfill (MCOA) | `--release 5.1`, yq v4 | **5.1 only** |
+| 10p | Percentile profiles (MCOA, opt-in) | `--percentile-profiles` or `--phases 10p`, yq v4, existing MCOA | **5.0+** |
 | 11 | MCOA → MCO switch | `--mode-switch` | **2.17 only** |
 | 12 | Version mismatch (any annotation value) | `--mode-switch` | **2.17 only** |
 | 13 | Uninstall cleanup — MCO mode | Destructive (prompts) | 2.16, 2.17 |
@@ -105,6 +112,8 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 20w | Workload metrics validation (Thanos) | `--data-plane`, workload CRD field | 2.17, 5.0 |
 | 20p | Pod metrics validation (Thanos) | `--data-plane`, pod CRD field | 2.17, 5.0 |
 | 21 | VM metrics validation (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
+| 21a | VM dashboard stat/table consistency (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
+| 21b | Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623; Perses part MCOA mode only) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 22 | Data-plane cleanup | `--data-plane` | 2.16, 2.17, 5.0 |
 
 ## Troubleshooting failures
@@ -123,7 +132,7 @@ If the script fails or a phase reports FAIL:
    - Use yaml.v2 lowercased field names for OCM types: `requiredclusterselector`, `labelselector`, `matchlabels`
    - Validate filtering via ManifestWork PrometheusRule distribution, not PlacementDecisions
 
-4. **Phase 10 (ConfigMap propagation MCOA)**: ConfigMap data keys are YAML strings, not JSON. The script uses `jq gsub` on `.data.prometheusRuleConfig` to do string replacement.
+4. **Phases 10b-10d (evaluation intervals)**: Require detected ACM >= 5.1, or explicit `--release 5.1` opt-in; older releases skip even with a custom MCOA image. The explicit override selects only 10b-10d by default. They need `yq` v4 to edit the YAML `prometheusRuleConfig` and fail without it. The capability probe sets sentinel percentage `125` with intervals `10m`/`30m` and polls until every expected namespace target (MCOA ManifestWork + OpenShift vendor + placement match) renders all three; an unsupported MCOA or a dead pipeline fails the probe. Case 1 in 10c removes the interval keys and restarts MCOA, so the new pod has no cached last-valid value and the cold-cache fallback to the defaults is deterministic. If the phases skip, check the release gate or `--data-plane` reason.
 
 5. **IsMCOTerminating stale state**: After MCO deletion, the operator caches a terminating flag in memory. The script detects this in phase 0 and restarts the operator pod.
 
@@ -138,12 +147,26 @@ If the script fails or a phase reports FAIL:
 
 9. **Stock ACM image limitations**: Stock ACM 2.16.0 image does NOT clean up RS resources on MCO deletion and does NOT support MCOA mode. Use custom images (via `--build` or `--image-override`) for full test coverage.
 
+10. **Phase 21b failures** (details: `docs/TROUBLESHOOTING.md`, section "Phase 21b: Perses Stat-Panel Check"):
+   - `Thanos query path returns no data (token/RBAC?)` — rbac-query-proxy answered with no data. Check `oc whoami` on the hub and the user's cluster access. Nothing was stopped.
+   - `hub does not count running fedora-vm-2 after …s` — the VM was (re)started less than one metrics push (300 s) ago, or its metrics are not collected. Rerunning is safe; the phase waits up to `TIMEOUT_HUB_METRIC_PROPAGATION`.
+   - `'Total … Overestimation' is not pinned with @ end()` / `… keeps counting it (MCOA #620/#621/#623 missing?)` — the deployed MCOA image lacks the fix (e.g. 2.17 before #623). A product finding, not an infra problem — do not retry.
+   - `… (lag)` — the hub still counted the VM as running at the range end after retries; rerun once.
+   - `@ end() not honored` / `1-week @ end() path check …` — the hub query path (query-frontend / query engine) does not evaluate `@ end()` as Perses needs. Report it; do not retry.
+   - `control: the pre-fix query shows no data …` — the range did not cover the VM's running period, so the check proved nothing. Check hub metrics for `fedora-vm-2` before the stop.
+
 ## Environment variables
 
 Timeouts (set in `bin/rs-e2e` or `config.sh`):
 
 - `TIMEOUT_E2E_RECONCILE` — Seconds to wait after MCO spec patches (default: 90)
 - `TIMEOUT_E2E_MODE_SWITCH` — Seconds to wait after annotation changes (default: 60)
+- `TIMEOUT_RS_INTERVAL_PROPAGATION` — Seconds to wait for interval propagation, probing, and write-back (default: 180)
+- `RS_EVAL_INTERVAL_TEST` — Rolling interval used by phase 10b (default: `10m`)
+- `RS_EVAL_INTERVAL_1D_TEST` — Daily interval used by phase 10b (default: `30m`)
+- `TIMEOUT_RS_PROFILE_PROPAGATION` — Seconds to wait for profile write-back (default: `180`)
+- `RS_PROFILE_CPU_TEST` — JSON CPU profile list used by phase 10p (default: `["P90","P95"]`)
+- `RS_PROFILE_MEMORY_TEST` — JSON memory profile list used by phase 10p (default: `["Max OverAll","P99"]`)
 - `TIMEOUT_PERSES_DASHBOARD` — Seconds to wait for Perses dashboard convergence (default: 300)
 - `TIMEOUT_COO_INSTALL` — Seconds to wait for COO installation before checking Perses (default: 120, in `config.sh`)
 - `TIMEOUT_MW_STUCK` — Seconds before a deleting ManifestWork is considered stuck (default: 120, in `config.sh`)

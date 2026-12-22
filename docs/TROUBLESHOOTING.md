@@ -4,6 +4,24 @@ Learnings and common issues encountered while developing and testing the right-s
 
 ---
 
+## Percentile profiles are missing, rejected, or differ from configuration
+
+Run `bin/rs-status --hub-only` to compare independent CPU/memory lists with
+observed daily-group profiles. Invalid names reject the entire affected list;
+`P0`, `P100`, decimal percentiles and names such as `M80` are unsupported.
+Missing/null/empty lists use `Max OverAll`, `P99`, and `P95` on a capable MCOA.
+A missing YAML parser is an error, not evidence that the defaults are configured.
+
+`bin/rs-e2e --percentile-profiles` runs the opt-in `10p` phase against the existing
+MCOA deployment and restores its captured configuration. It fails if an expected
+target lacks the requested rules, including when an older image ignores the
+profile fields. It checks each enabled feature's placement separately.
+
+New must-gather bundles include clean JSON profile snapshots with separate stderr.
+Offline analysis reports invalid lists, observed profile drift, and missing data.
+See [the profile guide](PERCENTILE-PROFILES.md) for prerequisites, examples,
+restoration behavior, and the difference between observed status and E2E coverage.
+
 ## MCOA Cluster Selection: In-Memory Predicate Evaluation
 
 MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in-memory predicate evaluation**: placement predicates are stored inside the right-sizing ConfigMaps (`rs-namespace-config`, `rs-virt-config`, and, when those features are enabled, `rs-workload-config` and `rs-pod-config`) as a `placementConfiguration` YAML key and evaluated against ManagedCluster objects during `Build()`. This eliminates the Placement scheduler dependency and the `ManagedClusterSetBinding` requirement.
@@ -29,6 +47,31 @@ kubectl rollout restart deployment/multicluster-observability-addon-manager \
 ```
 
 **Fix**: If the `placementConfiguration` key in the config ConfigMaps has restrictive label selectors, verify that the target ManagedCluster objects have the required labels. If MCOA hasn't reconciled, restart the addon manager deployment.
+
+## Evaluation interval not taking effect
+
+**Symptom**: `evaluationInterval` or `evaluationInterval1d` keeps reverting, or the rendered PrometheusRule groups remain at their defaults.
+
+**Supported values** (MCOA mode, ACM 5.1+):
+
+- `evaluationInterval`: single Prometheus duration from `5m` through `1h`, inclusive.
+- `evaluationInterval1d`: single Prometheus duration from `15m` through `6h`, inclusive.
+- Empty or absent keys mean `5m` and `15m` respectively. `300s` and `5m` are equivalent values.
+
+`1h30m` is rejected because it is a compound duration. `90m` is also rejected for `evaluationInterval` because its ceiling is `1h`; it is legal only for `evaluationInterval1d`. A bare YAML number such as `evaluationInterval: 5` is rejected because MCOA expects a duration string.
+
+**Diagnosis**:
+
+```bash
+oc get configmap rs-namespace-config rs-virt-config \
+  -n open-cluster-management-observability -o yaml
+oc logs deploy/multicluster-observability-addon-manager \
+  -n open-cluster-management-observability --tail=500 | \
+  grep -i 'Invalid evaluationInterval\|outside the allowed range'
+bin/rs-status
+```
+
+The MCOA log messages are `Logger.Info` lines, not status conditions or events, and `rs-collect-must-gather` collects 500 log lines by default. Their absence is therefore not proof that no rejection or ordering warning occurred. A stock pre-5.1 MCOA image silently ignores these keys; use ACM 5.1+ for normal interval-test runs. To deliberately test a custom MCOA before 5.1, pass `--release 5.1` to `rs-e2e`; this opts into phases 10b-10d only by default, and the capability probe still verifies the deployed image. A custom image alone does not bypass the release gate. If a GitOps or policy owner manages the ConfigMap, it may fight the operator's write-back and make a valid value appear to revert.
 
 ---
 
@@ -450,6 +493,97 @@ Or manually remove managed clusters first:
 kubectl delete managedcluster --all
 bin/install-custom-acm uninstall
 ```
+
+---
+
+## MCH Stuck Installing — OLM CSV Upgrade Deadlock
+
+**Symptom**: MCH stuck in `Installing` for hours or days. `oc get csv -n open-cluster-management` shows the current CSV in `Replacing` phase and a newer CSV in `Pending` with reason `OperatorConditionNotUpgradeable`.
+
+**Root cause**: The MCH operator sets `OperatorCondition.Upgradeable=False` (reason: `AlreadyPerformingUpgrade`) when MCH is mid-install or a component is unhealthy. If OLM simultaneously picks up a newer version from the catalog, the old CSV enters `Replacing` (effectively dead) while the new CSV can't activate because OLM respects the `Upgradeable=False` gate. Result: neither CSV is active, MCH has no running reconciler, and the deadlock persists until the condition is manually cleared.
+
+**Diagnosis**:
+```bash
+# Check CSV states — look for Replacing + Pending pair
+oc --context=hub get csv -n open-cluster-management --no-headers
+
+# Check the OperatorCondition gate
+oc --context=hub get operatorcondition -n open-cluster-management -o json | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for item in data.get('items', []):
+    name = item['metadata']['name']
+    for c in item.get('status', {}).get('conditions', []):
+        if c.get('type') == 'Upgradeable':
+            print(f'{name}: Upgradeable={c[\"status\"]} reason={c.get(\"reason\",\"\")} msg={c.get(\"message\",\"\")[:80]}')
+"
+# Look for: Upgradeable=False reason=AlreadyPerformingUpgrade
+
+# Find the underlying MCH component blocker
+oc --context=hub get mch multiclusterhub -n open-cluster-management \
+  -o jsonpath='{.status.components}' | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for k, v in d.items():
+    if v.get('status') != 'True':
+        print(f'{k}: {v.get(\"message\",\"\")[:80]}')
+"
+```
+
+**Fix**:
+
+1. **Resolve the underlying component blocker first** (e.g., disable an unused component — see [submariner-addon CrashLoopBackOff](#submariner-addon-crashloopbackoff-missing-webhook-tls-cert)).
+
+2. **Patch the OperatorCondition to break the deadlock** (all fields are required):
+   ```bash
+   oc --context=hub patch operatorcondition <replacing-csv-name> \
+     -n open-cluster-management --type=merge \
+     -p '{"spec":{"conditions":[{"type":"Upgradeable","status":"True",
+       "lastTransitionTime":"2026-01-01T00:00:00Z",
+       "reason":"ManualOverride",
+       "message":"Manually cleared to unblock CSV upgrade deadlock"}]}}'
+   ```
+
+3. **Watch the new CSV activate** (Pending → Installing → Succeeded within ~60s):
+   ```bash
+   watch oc --context=hub get csv -n open-cluster-management --no-headers
+   ```
+
+Once the new CSV is `Succeeded`, the new operator pods start and MCH reconciliation resumes.
+
+---
+
+## submariner-addon CrashLoopBackOff (Missing Webhook TLS Cert)
+
+**Symptom**: `submariner-addon` pod in `CrashLoopBackOff`. Logs show:
+```
+Error: open /tmp/k8s-webhook-server/serving-certs/tls.crt: no such file or directory
+```
+The deployment shows `ProgressDeadlineExceeded` and MCH component status reports `False` for `submariner-addon`, keeping MCH stuck in `Installing`.
+
+**Root cause**: The submariner-addon binary unconditionally starts a webhook server and expects a TLS cert at `/tmp/k8s-webhook-server/serving-certs/tls.crt` (controller-runtime default). The pod spec has no cert Secret mounted and no `ValidatingWebhookConfiguration` exists — so neither cert-manager nor OpenShift service-CA ever provisions one. This is a bug in affected ACM dev builds.
+
+**Diagnosis**:
+```bash
+# Confirm the crash reason
+oc --context=hub logs -n open-cluster-management deployment/submariner-addon --tail=10
+
+# Confirm no webhook config or cert Secret exists for submariner
+oc --context=hub get validatingwebhookconfiguration | grep submariner
+oc --context=hub get secret -n open-cluster-management | grep -i "submariner.*cert"
+```
+
+**Fix** (if Submariner is not used — check first):
+```bash
+oc --context=hub patch mch multiclusterhub -n open-cluster-management --type=merge \
+  -p '{"spec":{"overrides":{"components":[{"name":"submariner-addon","enabled":false}]}}}'
+```
+
+MCH removes the deployment and, with no other component blockers, reaches `Running`.
+
+**Note**: Do not disable if you use Submariner for cross-cluster networking. If you need it, the cert provisioning mechanism (a cert-manager `Certificate` or OpenShift service-CA `Service` annotation) is missing from the deployment spec — file a bug against `stolostron/submariner-addon`.
+
+**See also**: [MCH Stuck Installing — OLM CSV Upgrade Deadlock](#mch-stuck-installing--olm-csv-upgrade-deadlock) — this crash commonly co-occurs with the deadlock because a long-stuck MCH triggers OLM to attempt an upgrade.
 
 ---
 
@@ -1024,7 +1158,7 @@ oc get mco observability 2>&1  # should be NotFound
 
 **Symptom**: MCO shows `Failed` with `StatefulSetNotReady`. One or more `observability-thanos-receive-default-*` pods are `0/1` with hundreds of restarts. RS Policies may disappear. No new metrics reach Thanos.
 
-**Root cause**: The MinIO/S3 bucket backing object storage hit its quota. Thanos receive can't upload blocks → local TSDB fills the PVC → pod crashes → StatefulSet not ready → MCO Failed.
+**Root cause**: The S3 bucket (SeaweedFS, MinIO, or external) backing object storage hit its quota. Thanos receive can't upload blocks → local TSDB fills the PVC → pod crashes → StatefulSet not ready → MCO Failed.
 
 **Diagnosis**:
 ```bash
@@ -1041,7 +1175,7 @@ oc logs -n open-cluster-management-observability -l app.kubernetes.io/name=thano
 oc exec observability-thanos-receive-default-2 -n open-cluster-management-observability -- df -h /var/thanos/receive
 ```
 
-**Fix**: Increase the MinIO bucket quota or reduce retention to free space. The bucket quota must be increased first — without it, receive and compact can't upload regardless of PVC size.
+**Fix**: Increase the bucket quota or reduce retention to free space. The bucket quota must be increased first — without it, receive and compact can't upload regardless of PVC size.
 
 ```bash
 # Option 1: Increase bucket quota (from MinIO admin)
@@ -1231,3 +1365,50 @@ in phase 21a):
 > Note: phase 21 uses the *ratio* classifier (`ratio > 1.2` = underestimated), under which VM
 > underestimation can never register (max ratio = 1.1). The floor-based panels above are validated
 > in phase 21a instead.
+
+## Phase 21b: Perses Stat-Panel Check (MCOA #620/#621/#623)
+
+**Why it exists**: Perses runs **StatChart** queries as *range* queries and shows the last non-null
+point (`calculation: "last-number"`), but runs **Table** queries as *instant* queries at the range end.
+Without `@ end()`, a stopped VM stays in the "Total … Over/Underestimation" stat panels until its last
+running point leaves the dashboard range (up to 1 week), while the tables drop it at once. MCOA pins
+the four stat queries with `@ end()` (#620 main, #621 release-5.0, #623 release-2.17). Instant-query
+checks (21a, 21b Step 6) cannot see this, because an instant query at "now" drops the VM either way.
+
+**What 21b checks** (Perses part only in MCOA mode; skipped in MCO mode and with `--skip-perses-check`):
+
+| Step | Check |
+|------|-------|
+| C | The hub query path returns data: instant `vector(time())` (also measures the hub clock) and range `vector(1)`. Runs in every mode. |
+| 0 | The deployed `acm-rightsizing-openshift-virtualization` PersesDashboard has 4 StatChart panels, each with 1 query and `last-number`, pinned like the MCOA unit test expects (`[$days:] @ end()` ×2 and a pinned running filter). Warns when a deployed query (minus `@ end()`) no longer matches its `STAT_*_TMPL`. |
+| 0e | `max_over_time(vector(time())[1m:1m] @ end())` over 1 week (step 600) returns the range end `E` at every point, i.e. the query-frontend's day splits keep `@ end()` fixed. |
+| P | Before the stop, the hub counts `fedora-vm-2` as running, and both overestimation stat queries (scoped to that VM) count it. Runs in every mode. |
+| 7 | After the stop, `(<scoped stat query>) or vector(-1)` over `[stop − 15 min, E]` is `-1` at every point (counted nowhere), while the pre-fix query (no `@ end()`) still shows the stale value (the control that proves the check can see the bug). |
+
+**Timing facts it relies on**:
+- The hub gets a new sample every 300 s (MCO `interval` default, MCOA agent scrape interval), and the
+  hub lookback is 2 × interval = 600 s. A VM restarted a moment ago is not "running" on the hub yet —
+  Step P waits for that instead of failing.
+- The Thanos query-frontend aligns `start`/`end` down to the step (`--query-range.align-range-with-step`,
+  default true) before splitting by day, and rewrites `@ end()` to that aligned end. rs-e2e therefore
+  sends an end that is already a multiple of the step, and waits until it is past the moment the hub
+  stopped counting the VM.
+- rbac-query-proxy can answer an auth pre-check failure with `status: success` and no data, so "no data"
+  is never taken as a pass: the post-stop check needs the `-1` sentinel at every point.
+
+**Failure messages**:
+
+| Message | Likely cause | What to do |
+|---------|--------------|------------|
+| `Thanos query path returns no data (token/RBAC?)` | Token without access to all clusters, expired login, proxy pre-check failure | `oc whoami` on the hub; nothing was stopped |
+| `hub does not count running fedora-vm-2 after …s` | VM (re)started less than a push ago, metrics collection broken | Rerun (the phase waits); check `kubevirt_vm_running_status_last_transition_timestamp_seconds` for the VM on the hub |
+| `'Total …' is not pinned with @ end()` / `… keeps counting it (MCOA #620/#621/#623 missing?)` | Deployed MCOA image lacks the fix (e.g. 2.17 before #623) | Product finding — check the MCOA image, do not retry |
+| `… hub still reports it running at the range end (lag)` | Hub replica lag after the retries | Rerun once |
+| `… @ end() not honored on the query path` / `1-week @ end() path check: …` | Query-frontend or query engine does not evaluate `@ end()` as Perses needs | Report with the logged values; do not retry |
+| `control: the pre-fix query shows no data …` | The range missed the VM's running period, so the check proved nothing | Check hub data for `fedora-vm-2` before the stop |
+| `persesdashboard/… not found` | COO not installed or VM right-sizing disabled (MCOA mode) | Check `oc get persesdashboard -n observability-analytics`, or use `--skip-perses-check` |
+
+**Safety**: `fedora-vm-2` is restarted when the phase returns, and also by the script's EXIT handler if
+the run is aborted (Ctrl-C, SIGTERM, a bash error) while the VM is stopped. Only `fedora-vm-2` is ever
+stopped: it idles, so it stays in both overestimation panels. `fedora-vm-1` and the underestimation
+fixtures start their load from cloud-init `runcmd`, which may not run again after a restart.

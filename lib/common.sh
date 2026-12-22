@@ -328,22 +328,32 @@ detect_acm_namespace() {
 # variable would exit immediately; this form preserves any value exported by a parent
 # process (e.g. rs-e2e → setup-observability) while defaulting to empty if unset.
 RS_RELEASE="${RS_RELEASE:-}"
+RS_MCH_VERSION="${RS_MCH_VERSION:-}"
 
-# detect_release — sets RS_RELEASE from MCH status.currentVersion.
-# Short-circuits if RS_RELEASE already set (--release flag or parent export wins).
-# Exports RS_RELEASE so subprocess calls (setup-observability, rs-mode-switch) inherit.
+# detect_release — sets RS_RELEASE from MCH status.currentVersion, and
+# RS_MCH_VERSION to that exact version (release_at_least compares it).
+# Any 5.x MCH maps to RS_RELEASE=5.0; an unrecognized version defaults to 2.17
+# with a warning.
+# Short-circuits if RS_RELEASE already set (--release flag or parent export wins):
+# RS_MCH_VERSION is then empty, and an unrecognized RS_RELEASE exits 1.
+# Exports RS_RELEASE and RS_MCH_VERSION so subprocess calls (setup-observability,
+# rs-mode-switch) inherit.
 # Must be called after init_acm_tools() (needs $KUBE_CLI and $ACM_NAMESPACE).
 detect_release() {
+    # An explicit --release is intentionally only a coarse behaviour token.
+    # There is no exact MCH version to compare in this path.
+    RS_MCH_VERSION=""
     if [[ -n "$RS_RELEASE" ]]; then
-        [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || {
+        [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || {
             log_error "Inherited RS_RELEASE='$RS_RELEASE' is not a recognized release — set --release or unset RS_RELEASE"
             exit 1
         }
-        export RS_RELEASE; return
+        export RS_RELEASE RS_MCH_VERSION; return
     fi
     local version major minor
     version=$(get_resource_field mch multiclusterhub "$ACM_NAMESPACE" \
         '{.status.currentVersion}' 2>/dev/null || echo "")
+    RS_MCH_VERSION="$version"
     major=$(echo "$version" | cut -d. -f1)
     minor=$(echo "$version" | cut -d. -f2)
     if   [[ "$major" == "5"  ]];                    then RS_RELEASE="5.0"
@@ -353,8 +363,499 @@ detect_release() {
         log_warn "MCH version '${version:-<not found>}' not recognized — defaulting to 2.17; use --release to override"
         RS_RELEASE="2.17"
     fi
-    export RS_RELEASE
+    export RS_RELEASE RS_MCH_VERSION
     log_info "Release: $RS_RELEASE (auto-detected from MCH $version)"
+}
+
+# Compare the exact MCH version fetched by detect_release (RS_MCH_VERSION)
+# with a required major.minor, e.g. release_at_least 5.1.
+# Return 0 when the exact MCH major/minor meets the requirement.
+# Return 1 when it is older, unavailable, or unparseable.
+release_at_least() {
+    local required="$1" version_major version_minor required_major required_minor
+
+    [[ "$required" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+    required_major="${BASH_REMATCH[1]}"
+    required_minor="${BASH_REMATCH[2]}"
+    [[ "$RS_MCH_VERSION" =~ ^([0-9]+)\.([0-9]+)(\.[0-9]+)?([+-].*)?$ ]] || return 1
+    version_major="${BASH_REMATCH[1]}"
+    version_minor="${BASH_REMATCH[2]}"
+
+    if (( 10#$version_major > 10#$required_major )); then
+        return 0
+    fi
+    if (( 10#$version_major < 10#$required_major )); then
+        return 1
+    fi
+    (( 10#$version_minor >= 10#$required_minor ))
+}
+
+# --- Right-sizing prometheusRuleConfig helpers -------------------------------
+# MCOA stores prometheusRuleConfig as YAML; older configurations may be JSON.
+# JSON is read with jq alone. YAML needs yq v4, which README lists
+# as a prerequisite. The helpers never fall back to line-based YAML parsing:
+# quoted scalars and flow lists ([a, b]) would be misread.
+
+# Detect yq v4 or newer (Python yq and yq v3 use another syntax).
+# Caches the answer in RS_YQ_V4 ("yes"/"no") for the current shell.
+# Returns: 0 available; 1 missing or incompatible. Produces no output.
+rs_have_yq() {
+    local version version_re='version v?([0-9]+)\.'
+    if [[ -z "${RS_YQ_V4:-}" ]]; then
+        RS_YQ_V4=no
+        version=$(yq --version 2>/dev/null || true)
+        if [[ "$version" == *mikefarah* && "$version" =~ $version_re ]] && \
+            (( ${BASH_REMATCH[1]} >= 4 )); then
+            RS_YQ_V4=yes
+        fi
+    fi
+    [[ "$RS_YQ_V4" == "yes" ]]
+}
+
+# Normalize a prometheusRuleConfig blob (YAML or JSON) to one compact JSON object.
+# Args: blob. An empty or comment-only blob is {} (MCOA then uses its defaults).
+# Stdout: the compact JSON object.
+# Returns: 0 ok; 1 not a single YAML/JSON object, or YAML without yq v4.
+#   The reason goes to stderr.
+rs_rule_config_to_json() {
+    local blob="$1" json yaml_json
+    local to_object='
+        if length == 0 or (length == 1 and .[0] == null) then {}
+        elif length == 1 and (.[0] | type) == "object" then .[0]
+        else error("not a single object") end'
+
+    if [[ -z "${blob//[[:space:]]/}" ]]; then
+        printf '{}\n'
+        return 0
+    fi
+    if json=$(printf '%s\n' "$blob" | jq -cs "$to_object" 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    if ! rs_have_yq; then
+        log_error "Reading YAML prometheusRuleConfig requires yq v4 (brew install yq)"
+        return 1
+    fi
+    # Two steps instead of one pipeline: without pipefail a failed yq would
+    # hand jq an empty stream, which reads as {}.
+    if yaml_json=$(printf '%s\n' "$blob" | yq -o=json -I=0 '.' 2>/dev/null) && \
+        json=$(printf '%s\n' "$yaml_json" | jq -cs "$to_object" 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    log_error "prometheusRuleConfig is not a single YAML/JSON object"
+    return 1
+}
+
+# Read one top-level key from a prometheusRuleConfig blob (YAML or JSON).
+# Args: blob, key.
+# Stdout: the value. Strings print raw; numbers and booleans print as-is;
+#   lists and maps print as compact JSON, e.g. ["Max OverAll","P90"].
+# Returns: 0 value printed; 1 key missing, null, or empty;
+#   2 blob unreadable (see rs_rule_config_to_json; the reason goes to stderr).
+rs_rule_config_get() {
+    local blob="$1" key="$2" json value
+    json=$(rs_rule_config_to_json "$blob") || return 2
+    value=$(printf '%s\n' "$json" | jq -r --arg key "$key" '
+        if has($key) and .[$key] != null
+        then .[$key] | if type == "string" then . else tojson end
+        else empty end') || return 2
+    [[ -n "$value" ]] || return 1
+    printf '%s\n' "$value"
+}
+
+# Apply a jq filter to a prometheusRuleConfig blob and print the result as YAML.
+# Args: blob, jq filter, then extra jq arguments (e.g. --arg key K).
+# Stdout: block-style YAML, the format MCOA writes; key order is kept.
+# Returns: 0 ok; 1 unreadable blob, failed filter, or yq v4 unavailable.
+rs_rule_config_edit() {
+    local blob="$1" filter="$2" json
+    shift 2
+    if ! rs_have_yq; then
+        log_error "Editing prometheusRuleConfig requires yq v4 (brew install yq)"
+        return 1
+    fi
+    json=$(rs_rule_config_to_json "$blob") || return 1
+    json=$(printf '%s\n' "$json" | jq -c "$@" "$filter") || return 1
+    printf '%s\n' "$json" | yq -P '.'
+}
+
+# Set one top-level key in a prometheusRuleConfig blob.
+# Args: blob (YAML or JSON, may be empty), key, value. The value is read as
+#   YAML: 125 is a number, 10m a string, [a, b] a list; '125' forces a string.
+# Stdout: the updated blob as block-style YAML.
+# Returns: 0 ok; 1 unreadable blob or value, or yq v4 unavailable.
+rs_rule_config_set() {
+    local blob="$1" key="$2" value="$3" value_json
+    if ! rs_have_yq; then
+        log_error "Editing prometheusRuleConfig requires yq v4 (brew install yq)"
+        return 1
+    fi
+    value_json=$(printf 'value: %s\n' "$value" | yq -o=json -I=0 '.value' 2>/dev/null) || {
+        log_error "Cannot read '$value' as a YAML value for prometheusRuleConfig key '$key'"
+        return 1
+    }
+    rs_rule_config_edit "$blob" '.[$key] = $value' --arg key "$key" --argjson value "$value_json"
+}
+
+# Remove one top-level key from a prometheusRuleConfig blob.
+# Args: blob (YAML or JSON, may be empty), key.
+# Stdout: the updated blob as block-style YAML ({} when no key remains).
+# Returns: 0 ok; 1 unreadable blob or yq v4 unavailable.
+rs_rule_config_unset() {
+    rs_rule_config_edit "$1" 'del(.[$key])' --arg key "$2"
+}
+
+# Print the live prometheusRuleConfig blob of a right-sizing ConfigMap.
+# Args: ConfigMap name, namespace.
+# Stdout: the raw blob (empty when the key is not set).
+# Returns: the oc/kubectl status (non-zero when the ConfigMap is missing or the
+#   API is unreachable).
+rs_rule_config_from_cluster() {
+    local cm="$1" namespace="$2"
+    $KUBE_CLI get configmap "$cm" -n "$namespace" \
+        -o jsonpath='{.data.prometheusRuleConfig}' --request-timeout=10s
+}
+
+# Convert a single-unit Prometheus duration to milliseconds.
+# Args: duration such as 300s, 5m or 1h (units ms, s, m, h, d, w, y).
+#   Compound durations (1h30m) are rejected, matching MCOA's pattern; so is zero.
+# Stdout: the number of milliseconds.
+# Returns: 0 ok; 1 not a valid single-unit duration.
+rs_duration_ms() {
+    local value="$1" number unit multiplier
+    [[ "$value" =~ ^([0-9]+)(ms|s|m|h|d|w|y)$ ]] || return 1
+    number="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    [[ "$number" =~ [1-9] ]] || return 1
+    case "$unit" in
+        ms) multiplier=1 ;;
+        s)  multiplier=1000 ;;
+        m)  multiplier=60000 ;;
+        h)  multiplier=3600000 ;;
+        d)  multiplier=86400000 ;;
+        w)  multiplier=604800000 ;;
+        y)  multiplier=31536000000 ;;
+    esac
+    awk -v number="$number" -v multiplier="$multiplier" 'BEGIN { printf "%.0f\n", number * multiplier }'
+}
+
+# Validate an optional duration against inclusive minimum/maximum bounds.
+# Args: value, minimum, maximum (single-unit durations).
+# Returns: 0 valid/empty; 1 parsing failure; 2 outside bounds.
+# Produces no output and does not access or modify the cluster.
+rs_eval_interval_check() {
+    local value="$1" min="$2" max="$3" value_ms min_ms max_ms rc
+    [[ -z "$value" ]] && return 0
+    value_ms=$(rs_duration_ms "$value") || return 1
+    min_ms=$(rs_duration_ms "$min") || return 1
+    max_ms=$(rs_duration_ms "$max") || return 1
+    # Keep the comparison in awk: Bash arithmetic is signed 64-bit and wraps
+    # for sufficiently large, otherwise well-formed durations. The operator
+    # rejects those values as overflow, so the local validator must not accept
+    # a wrapped value as being inside the configured range.
+    if awk -v value="$value_ms" -v minimum="$min_ms" -v maximum="$max_ms" \
+        'BEGIN { if (value < minimum || value > maximum) exit 2; exit 0 }' \
+        >/dev/null 2>&1; then
+        return 0
+    else
+        rc=$?
+    fi
+    [[ "$rc" -eq 2 ]] && return 2
+    return 1
+}
+
+# --- Percentile profile helpers ----------------------------------------------
+# cpuAggregator and memoryAggregator are independent lists inside prometheusRuleConfig.
+# Missing, null, and empty lists mean the MCOA defaults. An invalid name rejects the
+# whole list; the effective set is then unknown because only the operator has its
+# last-valid cache.
+
+# Parse one JSON/YAML object from a string argument and print compact JSON.
+# A blank or comment-only blob is {} (the same defaults as rs_rule_config_to_json).
+# JSON null and other non-objects stay errors. JSON needs only jq. YAML uses rs_have_yq.
+# Args: blob.
+# Stdout: the compact JSON object.
+# Returns: 0 and the object; 1 on a bad blob or when YAML needs yq v4.
+#   The reason goes to stderr.
+rs_profile_object_json() {
+    local blob="$1" json yaml_json=""
+    if [[ -z "${blob//[[:space:]]/}" ]]; then
+        printf '{}\n'
+        return 0
+    fi
+    if json=$(printf '%s\n' "$blob" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    # A JSON null is not a comment-only YAML blob. jq -e exits 1 when its
+    # last output is null, so test the type instead of selecting the value.
+    if printf '%s\n' "$blob" | jq -e 'type == "null"' >/dev/null 2>&1; then
+        log_error "Profile configuration must contain one YAML/JSON object"
+        return 1
+    fi
+    if ! rs_have_yq; then
+        log_error "Reading YAML profile configuration requires yq v4 (brew install yq)"
+        return 1
+    fi
+    if yaml_json=$(printf '%s\n' "$blob" | yq -o=json -I=0 '.' 2>/dev/null) && \
+        json=$(printf '%s\n' "$yaml_json" | jq -cse 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null); then
+        printf '%s\n' "$json"
+        return 0
+    fi
+    # yq emits null for a comment-only document. Keep that as {} and leave every
+    # other non-object as an error, so a failed yq is not read as an empty object.
+    if [[ -n "$yaml_json" ]] && printf '%s\n' "$yaml_json" | jq -e 'type == "null"' >/dev/null 2>&1 && \
+        ! printf '%s\n' "$blob" | grep -v '^[[:space:]]*#' | grep '[^[:space:]]' >/dev/null; then
+        printf '{}\n'
+        return 0
+    fi
+    log_error "Profile configuration must contain one YAML/JSON object"
+    return 1
+}
+
+# Describe CPU/memory profile lists from a rule-config blob as JSON.
+# Missing/null/empty lists use MCOA defaults; invalid edits have unknown effective
+# values because only the running operator knows its last-valid cache. Returns 1
+# on parsing/dependency failure; invalid lists are reported with valid=false.
+rs_profile_config_summary() {
+    local json
+    json=$(rs_profile_object_json "$1") || return 1
+    jq -c '
+        def canonical:
+            if type != "string" then null
+            else gsub("^\\s+|\\s+$"; "") |
+                if . == "Max OverAll" then .
+                elif test("^[Pp][0-9]{1,2}$") then
+                    .[1:] | tonumber | if . > 0 and . < 100 then "P\(.)" else null end
+                else null end
+            end;
+        def summary:
+            . as $raw |
+            if . == null or . == [] then
+                {configured:$raw, effective:["Max OverAll","P99","P95"], source:"default", valid:true}
+            elif type != "array" then
+                {configured:$raw, effective:null, source:"invalid", valid:false, error:"Expected a list of profile names"}
+            else map(canonical) as $names |
+                if any($names[]; . == null) then
+                    {configured:$raw, effective:null, source:"invalid", valid:false,
+                     error:"Expected Max OverAll or integer P1 through P99; the entire list is rejected"}
+                else {configured:$raw, effective:(reduce $names[] as $p ([];
+                    if index($p) == null then . + [$p] else . end)), source:"custom", valid:true} end
+            end;
+        {cpu:(.cpuAggregator | summary), memory:(.memoryAggregator | summary)}
+    ' <<< "$json"
+}
+
+# Print the right-sizing ConfigMaps that carry prometheusRuleConfig profiles.
+# Stdout: one ConfigMap name per line.
+# Returns: 0.
+rs_profile_configmap_names() {
+    printf '%s\n' rs-namespace-config rs-virt-config rs-workload-config rs-pod-config
+}
+
+# Map one right-sizing ConfigMap to the PrometheusRule it renders.
+# Args: ConfigMap name.
+# Stdout: the PrometheusRule name.
+# Returns: 0 printed; 1 the name is not a profile ConfigMap.
+rs_profile_rule_name() {
+    case "$1" in
+        rs-namespace-config) printf '%s\n' acm-rs-namespace-prometheus-rules ;;
+        rs-virt-config) printf '%s\n' acm-rs-virt-prometheus-rules ;;
+        rs-workload-config) printf '%s\n' acm-rs-workload-prometheus-rules ;;
+        rs-pod-config) printf '%s\n' acm-rs-pod-prometheus-rules ;;
+        *) return 1 ;;
+    esac
+}
+
+# Map one profile ConfigMap to the MCO analytics feature that owns it.
+# Args: ConfigMap name.
+# Stdout: the feature field name under spec.capabilities.platform.analytics.
+# Returns: 0 printed; 1 the name is not a profile ConfigMap.
+rs_profile_feature_name() {
+    case "$1" in
+        rs-namespace-config) printf '%s\n' namespaceRightSizingRecommendation ;;
+        rs-virt-config) printf '%s\n' virtualizationRightSizingRecommendation ;;
+        rs-workload-config) printf '%s\n' workloadRightSizingRecommendation ;;
+        rs-pod-config) printf '%s\n' podRightSizingRecommendation ;;
+        *) return 1 ;;
+    esac
+}
+
+# Classify one profile feature on an MCO object.
+# A missing field means the release does not have that feature. enabled:false
+# means the feature exists and is off. Stock ACM 5.0 has no workload or pod field.
+# Args: MCO JSON, ConfigMap name.
+# Stdout: enabled, disabled, or absent.
+# Returns: 0.
+rs_profile_feature_state() {
+    local feature
+    feature=$(rs_profile_feature_name "$2") || { printf '%s\n' absent; return 0; }
+    jq -r --arg feature "$feature" '
+        .spec.capabilities.platform.analytics[$feature] as $value |
+        if $value == null then "absent"
+        elif $value.enabled == true then "enabled"
+        else "disabled" end
+    ' <<< "$1"
+}
+
+# Read addon ManifestWorks once; print their metadata and RS PrometheusRules.
+# Rule names come from rs_profile_configmap_names and rs_profile_rule_name.
+# Retries a transient API error the way mcoa_rs_snapshot_retry does.
+# Args: none.
+# Stdout: a ManifestWork List containing only the profile PrometheusRules.
+# Returns: 0 printed; 1 every attempt failed. Does not change the current context.
+rs_profile_manifestworks_json() {
+    local attempt=1 works rules='[]' cm rule filtered
+    while IFS= read -r cm; do
+        rule=$(rs_profile_rule_name "$cm") || return 1
+        rules=$(jq -c --arg rule "$rule" '. + [$rule]' <<< "$rules") || return 1
+    done < <(rs_profile_configmap_names)
+    while true; do
+        if works=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -A -o json --request-timeout=15s); then
+            if filtered=$(jq -ce --arg pattern "$MCOA_MW_PATTERN" --argjson rules "$rules" '
+                select(.items | type == "array") |
+                {items:[.items[] | select((.metadata.name // "") | contains($pattern)) |
+                    {metadata:{name:.metadata.name,namespace:.metadata.namespace},
+                     spec:{workload:{manifests:[.spec.workload.manifests[]? |
+                        select(.kind == "PrometheusRule" and ((.metadata.name // "") as $name | $rules | index($name)))]}}}]}
+            ' <<< "$works"); then
+                printf '%s\n' "$filtered"
+                return 0
+            fi
+        fi
+        [[ "$attempt" -ge 3 ]] && return 1
+        sleep 10
+        attempt=$((attempt + 1))
+    done
+}
+
+# Print recommendation profile labels per cluster/daily group from a work List.
+# Args: ManifestWork List JSON, PrometheusRule name.
+# Stdout: a JSON array. An empty array means no observed recommendations, not
+#   proof that the feature is disabled or healthy.
+# Returns: 0 printed; 1 the work List is not JSON.
+rs_profile_rendered_summary() {
+    jq -ce --arg rule "$2" '
+        select(.items | type == "array") |
+        [ .items[] as $work | $work.spec.workload.manifests[]? |
+          select(.kind == "PrometheusRule" and .metadata.name == $rule) |
+          .spec.groups[]? | select(.name | test("-1d\\.rules?$")) |
+          {cluster:$work.metadata.namespace, group:.name,
+           cpu:([.rules[]? | select((.record // "") | endswith(":cpu_recommendation")) | .labels.profile] | unique),
+           memory:([.rules[]? | select((.record // "") | endswith(":memory_recommendation")) | .labels.profile] | unique)} ]
+    ' <<< "$1"
+}
+
+# Combine one ConfigMap JSON object and a work List (or null on read failure).
+# ACM 2.16 and 2.17 render only Max OverAll, so those releases report that fixed
+# set and leave matches_config null instead of calling the 5.x default a drift.
+# Args: ConfigMap JSON, ManifestWork List JSON or null.
+# Stdout: the report. A parse failure is {"error":"<reason>"} with no color codes.
+# Returns: 0 for a profile report; 1 for an unreadable ConfigMap.
+#   Comparisons cover observed groups only, not placement completeness.
+rs_profile_report() {
+    local cm="$1" works="$2" name blob summary rendered rule errfile reason
+    name=$(jq -er '.metadata.name' <<< "$cm") || {
+        printf '%s\n' '{"error":"ConfigMap JSON has no metadata.name"}'
+        return 1
+    }
+    rule=$(rs_profile_rule_name "$name") || {
+        printf '%s\n' '{"error":"ConfigMap is not a right-sizing profile ConfigMap"}'
+        return 1
+    }
+    rendered='null'
+    if [[ "$works" != null ]]; then
+        rendered=$(rs_profile_rendered_summary "$works" "$rule") || rendered='null'
+    fi
+    if release_is_216 || release_is_217; then
+        jq -cn --arg release "$RS_RELEASE" --argjson rendered "$rendered" '
+            def fixed: {configured:null, effective:["Max OverAll"], source:"fixed", valid:true};
+            {cpu:fixed, memory:fixed,
+             note:("ACM " + $release + " renders only Max OverAll; percentile lists are not configurable"),
+             rendered:(if $rendered == null then null else
+                [$rendered[] | . + {matches_config:null}] end),
+             rendered_error:(if $rendered == null then "ManifestWorks unavailable" else null end)}
+        '
+        return 0
+    fi
+    if ! jq -e '.data.prometheusRuleConfig | type == "string"' <<< "$cm" >/dev/null; then
+        printf '%s\n' '{"error":"prometheusRuleConfig is missing or not a string"}'
+        return 1
+    fi
+    blob=$(jq -r '.data.prometheusRuleConfig' <<< "$cm")
+    errfile=$(mktemp)
+    if ! summary=$(rs_profile_config_summary "$blob" 2>"$errfile"); then
+        reason=$(sed $'s/\033\\[[0-9;]*m//g' "$errfile" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        rm -f "$errfile"
+        jq -nc --arg error "${reason:-Profile configuration could not be parsed}" '{error:$error}'
+        return 1
+    fi
+    rm -f "$errfile"
+    jq -cn --argjson config "$summary" --argjson rendered "$rendered" '
+        $config + {rendered: (if $rendered == null then null else
+            [$rendered[] | . + {matches_config:
+                (if $config.cpu.valid and $config.memory.valid then
+                    (.cpu == ($config.cpu.effective | sort) and .memory == ($config.memory.effective | sort))
+                 else null end)}] end),
+            rendered_error:(if $rendered == null then "ManifestWorks unavailable" else null end)}
+    '
+}
+
+# Assert every daily group of one rule across a cluster work List.
+# Args: works, rule name, canonical CPU array, canonical memory array, headroom percentage.
+# Namespace uses namespace plus cluster groups and includes request_hard.
+# Virtualization uses those two groups with request, usage and recommendation.
+# Workload and pod use one group and include limit records.
+# Stdout: none.
+# Returns: 0 every expected record matches; 1 a group, record, quantile or headroom differs.
+rs_profile_rules_match() {
+    local prefix group_prefix scopes metrics
+    case "$2" in
+        acm-rs-namespace-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["namespace","cluster"]'; metrics='["request","usage","recommendation","request_hard"]' ;;
+        acm-rs-virt-prometheus-rules)
+            prefix="acm_rs_vm"; group_prefix="acm-vm-right-sizing"
+            scopes='["namespace","cluster"]'; metrics='["request","usage","recommendation"]' ;;
+        acm-rs-workload-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["workload"]'; metrics='["request","limit","usage","recommendation"]' ;;
+        acm-rs-pod-prometheus-rules)
+            prefix="acm_rs"; group_prefix="acm-right-sizing"
+            scopes='["pod"]'; metrics='["request","limit","usage","recommendation"]' ;;
+        *) return 1 ;;
+    esac
+    jq -e --arg rule "$2" --argjson cpu "$3" --argjson memory "$4" \
+        --argjson percent "$5" --arg prefix "$prefix" --arg group_prefix "$group_prefix" \
+        --argjson scopes "$scopes" --argjson metrics "$metrics" '
+        [ .items[]? | .spec.workload.manifests[]? |
+          select(.kind == "PrometheusRule" and .metadata.name == $rule) | .spec.groups[]? ] as $groups |
+        all($scopes[]; . as $scope |
+            ($group_prefix + "-" + $scope + (if $scope == "cluster" then "-1d.rule" else "-1d.rules" end)) as $name |
+            [$groups[] | select(.name == $name)] as $daily |
+            ($daily | length) == 1 and
+            all(["cpu", "memory"][]; . as $resource |
+                (if $resource == "cpu" then $cpu else $memory end) as $profiles |
+                all($metrics[];
+                    ($prefix + ":" + $scope + ":" + $resource + "_" + .) as $record |
+                    [$daily[0].rules[]? | select(.record == $record)] as $records |
+                    ($records | map(.labels.profile) | sort) == ($profiles | sort) and
+                    all($records[];
+                        .labels.profile as $profile |
+                        (if $record | endswith("_recommendation") then
+                            $prefix + ":" + $scope + ":" + $resource + "_usage:5m"
+                         else $record + ":5m" end) as $input |
+                        (if $profile == "Max OverAll" then "max_over_time(" + $input + "[1d])"
+                         else "quantile_over_time(" + (($profile[1:] | tonumber) / 100 | tostring) + ", " + $input + "[1d])" end) as $aggregation |
+                        ((.expr // "") | startswith($aggregation)) and
+                        (if $record | endswith("_recommendation") then
+                            ((.expr // "") | contains("* (" + ($percent | tostring) + "/100)")) else true end)
+                    )
+                )
+            )
+        )
+    ' <<< "$1" >/dev/null
 }
 
 release_is_50()  { [[ "$RS_RELEASE" == "5.0"  ]]; }
@@ -470,11 +971,16 @@ cleanup_mce_leftovers() {
 }
 
 # Fail install if an existing MCE CSV major.minor does not match the target channel (T3).
+# CSVs that OLM copies into multicluster-engine from AllNamespaces operators
+# (label olm.copiedFrom, e.g. COO) are not MCE and are ignored.
+# Args: target channel (stable-X.Y); empty skips the check.
+# Returns: 0 no mismatch; 1 a leftover MCE CSV of another version (logged).
 preflight_mce_csv_channel() {
     local expected_channel="${1:-}"
     [[ -z "$expected_channel" ]] && return 0
     local csv_names expected_ver csv_name leftover
-    csv_names=$($KUBE_CLI get csv -n multicluster-engine --no-headers \
+    # Skip CSVs OLM copies from AllNamespaces operators (e.g. COO); they are not MCE.
+    csv_names=$($KUBE_CLI get csv -n multicluster-engine -l '!olm.copiedFrom' --no-headers \
         -o custom-columns=NAME:.metadata.name --request-timeout=15s 2>/dev/null || true)
     [[ -z "$csv_names" ]] && return 0
     expected_ver="${expected_channel#stable-}"

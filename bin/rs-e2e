@@ -34,7 +34,14 @@
 #   9d   Re-enable all RS features (MCOA) (--mode-switch)
 #   9e   NamespaceBinding change (MCOA) (--mode-switch)
 #   9f   Workload/pod toggle (MCOA)    (CRD must have the fields)
-#   10   ConfigMap propagation (MCOA)  (--mode-switch)
+#   10a  ConfigMap propagation (MCOA)  (--mode-switch)
+#   10b  Evaluation interval propagation (MCOA)
+#   10c  Evaluation interval validation/write-back (MCOA)
+#   10d  Evaluation interval defaults/no-backfill (MCOA)
+#   10p  Percentile profiles (explicit opt-in; not selected by --phases 10)
+#   --phases 10 selects 10a-10d; --release 5.1 defaults to 10b-10d.
+#   4 and 10a-10d and 10p need yq v4; 10b-10d also need ACM 5.1+ (or --release 5.1).
+#   10p also needs ACM 5.0+ MCOA (or --release 5.0 on an older hub).
 #
 #   Group 3: Mode round-trip tests
 #   11   MCOA -> MCO switch            (--mode-switch)
@@ -49,7 +56,7 @@
 #   20p  Pod metrics validation (Thanos)
 #   21   VM metrics validation (Thanos)
 #   21a  VM dashboard query consistency (Thanos)
-#   21b  Stopped VM exclusion (ACM-41141)
+#   21b  Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623)
 #   22   Data-plane cleanup
 #
 #   Group 5: Destructive tests (MCO deletion/reinstall, runs last)
@@ -86,9 +93,27 @@ IMAGE_OVERRIDE_ONLY=false
 SELECTED_PHASES=""
 AUTO_CONFIRM=false
 SKIP_PERSES_CHECK=false
+PERCENTILE_PROFILES=false
+E2E_PROFILE_NS_SNAPSHOT=""
+E2E_PROFILE_VIRT_SNAPSHOT=""
+E2E_PROFILE_WORKLOAD_SNAPSHOT=""
+E2E_PROFILE_POD_SNAPSHOT=""
+E2E_PROFILE_NS_PENDING=false
+E2E_PROFILE_VIRT_PENDING=false
+E2E_PROFILE_WORKLOAD_PENDING=false
+E2E_PROFILE_POD_PENDING=false
 THANOS_PF_PID=""
 CAPTURED_COO_VERSION=""
 CAPTURED_PERSES_IMAGE=""
+E2E_CAPTURED_NS_RULE_CONFIG=""
+E2E_CAPTURED_VIRT_RULE_CONFIG=""
+E2E_CAPTURED_NS_PLACEMENT=""
+E2E_CAPTURED_VIRT_PLACEMENT=""
+E2E_CAPTURED_NS_PLACEMENT_SET=false
+E2E_CAPTURED_VIRT_PLACEMENT_SET=false
+E2E_CAPTURED_FEATURES_SET=false
+E2E_CAPTURED_NS_FEATURE=""
+E2E_CAPTURED_VIRT_FEATURE=""
 
 RESULT_IDS=()
 RESULT_NAMES=()
@@ -100,12 +125,14 @@ TOTAL_FAIL=0
 TOTAL_SKIP=0
 PHASE_FAIL_REASON=""
 PHASE_SKIP_REASON=""
+PHASE_PASS_NOTE=""
 E2E_START_TIME=0
 
 # =============================================================================
 # CLI
 # =============================================================================
 
+# Print the command-line help to stdout.
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options] [mco|mcoa]
@@ -118,9 +145,10 @@ Options:
   --no-metrics-wait      Skip the metrics collection wait (phase 19)
   --build mco|mcoa|both  Build, push, and apply custom images before tests
   --image-override       Apply existing image-override.json (no build)
+  --percentile-profiles  Run profile phase 10p only (unless --phases is supplied)
   --phases PHASES        Run specific phases (comma-separated, ranges OK: 0-3,5,9a)
-  --release 2.16|2.17|5.0  ACM release (required when testing 5.0 images on a 2.17 cluster)
-  --skip-perses-check    Skip COO/Perses dashboard verification
+  --release 2.16|2.17|5.0|5.1  ACM release override (5.1 selects only interval phases by default)
+  --skip-perses-check    Skip COO/Perses dashboard verification (incl. the 21b stat-panel check)
   --yes                  Auto-confirm destructive phases (no prompts)
   -h, --help             Show this help
 
@@ -135,21 +163,36 @@ Examples:
   $(basename "$0") --build mco --skip-uninstall
   $(basename "$0") --phases 0-3,5,13-16
   $(basename "$0") --release 5.0 --skip-uninstall   # Test 5.0 images on 2.17 cluster
+  $(basename "$0") --release 5.1                 # Run interval phases only (10b-10d)
+  $(basename "$0") --percentile-profiles # Requires active MCOA right-sizing
   $(basename "$0") --mode-switch --yes    # Full run, no prompts
 EOF
 }
 
+# Pick the default phase list when --phases was not given: an explicit
+# --release 5.1 (no MCH version detected) selects only 10b-10d, 5.0 the MCOA
+# phases, 2.16 and 2.17 their existing sets; --data-plane appends 17-22.
+# Globals: reads RS_RELEASE, RS_MCH_VERSION, SKIP_UNINSTALL, MODE_SWITCH,
+#   DATA_PLANE and PERCENTILE_PROFILES; sets SELECTED_PHASES (expanded), or
+#   leaves it empty to run every phase. --percentile-profiles alone selects 10p.
 apply_release_phase_defaults() {
     [[ -n "$SELECTED_PHASES" ]] && return   # --phases wins
-    if release_is_50; then
-        SELECTED_PHASES="0,0a,1,9a,9b,9c,9d,9e,9f,10"
+    if [[ "$PERCENTILE_PROFILES" == true ]]; then
+        SELECTED_PHASES="10p"
+        return 0
+    fi
+    if [[ "$RS_RELEASE" == "5.1" && -z "$RS_MCH_VERSION" ]]; then
+        # An explicit --release 5.1 is an opt-in for just the interval tests.
+        SELECTED_PHASES="10b,10c,10d"
+    elif release_is_50; then
+        SELECTED_PHASES="0,0a,1,9a,9b,9c,9d,9e,9f,10a,10b,10c,10d"
     elif release_is_216; then
         SELECTED_PHASES="$( [[ "$SKIP_UNINSTALL" == "true" ]] && \
             echo "0,1,2a,2b,2c,2d,2e,3,4" || \
             echo "0,1,2a,2b,2c,2d,2e,3,4,13" )"
     else  # 2.17 — existing behavior
         if [[ "$SKIP_UNINSTALL" == "true" && "$MODE_SWITCH" == "true" ]]; then
-            SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a,5,6,7,8,9a,9b,9c,9d,9e,9f,10,11,12"
+            SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a,5,6,7,8,9a,9b,9c,9d,9e,9f,10a,11,12"
         elif [[ "$SKIP_UNINSTALL" == "true" ]]; then
             SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a"
         elif [[ "$MODE_SWITCH" == "false" ]]; then
@@ -164,6 +207,11 @@ apply_release_phase_defaults() {
     fi
 }
 
+# Parse the command line into the option globals (SKIP_UNINSTALL, MODE_SWITCH,
+# DATA_PLANE, SKIP_VM, NO_METRICS_WAIT, BUILD_TARGET, IMAGE_OVERRIDE_ONLY,
+# SKIP_PERSES_CHECK, AUTO_CONFIRM, SELECTED_PHASES, RS_RELEASE, FORCE_MODE).
+# Args: the script arguments.
+# Exits 0 after --help, 1 on an unknown option or a missing or invalid value.
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -177,6 +225,7 @@ parse_args() {
                 [[ -z "$BUILD_TARGET" ]] && { log_error "--build requires mco|mcoa|both"; exit 1; }
                 shift 2 ;;
             --image-override) IMAGE_OVERRIDE_ONLY=true; shift ;;
+            --percentile-profiles) PERCENTILE_PROFILES=true; shift ;;
             --skip-perses-check) SKIP_PERSES_CHECK=true; shift ;;
             --yes|-y)         AUTO_CONFIRM=true; shift ;;
             --phases)
@@ -186,14 +235,21 @@ parse_args() {
                 shift 2 ;;
             --release)
                 RS_RELEASE="${2:-}"
-                [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || {
-                    log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+                [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || {
+                    log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
                 shift 2 ;;
             -h|--help) usage; exit 0 ;;
             mco|mcoa)  FORCE_MODE="$1"; shift ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
+    if [[ "$PERCENTILE_PROFILES" == true && "$DATA_PLANE" == true ]]; then
+        log_error "--percentile-profiles cannot be combined with --data-plane"
+        exit 1
+    fi
+    if [[ "$PERCENTILE_PROFILES" == true && -n "$SELECTED_PHASES" && ",$SELECTED_PHASES," != *",10p,"* ]]; then
+        log_warn "--percentile-profiles is not included because --phases does not list 10p"
+    fi
 }
 
 # =============================================================================
@@ -268,6 +324,7 @@ run_phase() {
 
     PHASE_FAIL_REASON=""
     PHASE_SKIP_REASON=""
+    PHASE_PASS_NOTE=""
 
     local phase_start=$SECONDS
     set +e
@@ -277,7 +334,7 @@ run_phase() {
     local phase_duration=$((SECONDS - phase_start))
 
     if [[ $rc -eq 0 ]]; then
-        record_result "$id" "$name" "PASS" "" "$phase_duration"
+        record_result "$id" "$name" "PASS" "${PHASE_PASS_NOTE:-}" "$phase_duration"
     elif [[ $rc -eq 2 ]]; then
         record_result "$id" "$name" "SKIP" "${PHASE_SKIP_REASON:-skipped}" "$phase_duration"
     else
@@ -568,16 +625,6 @@ mw_rule_expr_has() {
     return 1
 }
 
-# set_rs_recommendation_percentage <configmap> <from> <to>
-set_rs_recommendation_percentage() {
-    local cm="$1" from="$2" to="$3"
-    local _json
-    _json=$(kube_retry $KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o json | \
-        jq --arg from "$from" --arg to "$to" \
-        '.data.prometheusRuleConfig |= (. as $v | try ($v | fromjson | .recommendationPercentage = ($to | tonumber) | tojson) catch ($v | gsub("recommendationPercentage: \($from)"; "recommendationPercentage: \($to)")))')
-    kube_apply_json "$_json"
-}
-
 manifestwork_contains() {
     local pattern="$1"
     local mc_list
@@ -590,6 +637,412 @@ manifestwork_contains() {
         done
     done
     return 1
+}
+
+# Cached result of rs_eval_interval_probe: unknown (not probed yet), yes or no.
+RS_EVAL_INTERVAL_SUPPORT="unknown"
+
+# jq definitions for the target-scoped ManifestWork checks of phases 10b-10d.
+# They mirror how MCOA picks the clusters that render a right-sizing rule:
+# IsOpenShiftVendor (internal/addon/common/managedcluster.go) and
+# clusterMatchesPlacement (internal/analytics/rightsizing/handlers/handler.go).
+# The program input is the snapshot printed by mcoa_rs_snapshot.
+MCOA_RS_TARGETS_JQ='
+# A struct field matched case-insensitively, as Go encoding/json does (the last
+# matching key wins). Null when absent or when the input is not an object.
+def field($name):
+    if type == "object" then
+        [to_entries[] | select((.key | ascii_downcase) == ($name | ascii_downcase)) | .value] | last
+    else null end;
+
+# Go rejects a placement with a mistyped predicate field; MCOA then uses the
+# default placement.
+def requirement_ok:
+    . == null or (type == "object" and
+        (field("key") | . == null or type == "string") and
+        (field("operator") | . == null or type == "string") and
+        (field("values") | . == null or (type == "array" and all(.[]; type == "string"))));
+def requirements_ok: . == null or (type == "array" and all(.[]; requirement_ok));
+def predicate_ok:
+    . == null or (type == "object" and (field("requiredClusterSelector") |
+        . == null or (type == "object" and
+            (field("labelSelector") | . == null or (type == "object" and
+                (field("matchLabels") | . == null or (type == "object" and all(.[]; type == "string"))) and
+                (field("matchExpressions") | requirements_ok))) and
+            (field("claimSelector") | . == null or (type == "object" and
+                (field("matchExpressions") | requirements_ok))))));
+
+# Predicates of a parsed placementConfiguration. A missing, unparseable or
+# mistyped placement is the default placement, which has no predicates.
+def placement_predicates:
+    (field("spec") | field("predicates")) as $predicates |
+    if ($predicates | type) == "array" and all($predicates[]; predicate_ok)
+    then $predicates else [] end;
+
+# metav1.LabelSelector semantics. An invalid requirement (empty key, unknown
+# operator, wrong number of values) matches nothing, as the selector errors.
+def labels_match($labels):
+    all((field("matchLabels") // {}) | to_entries[]; $labels[.key] == .value) and
+    all((field("matchExpressions") // [])[];
+        (field("key") // "") as $key | (field("operator") // "") as $op |
+        (field("values") // []) as $values | ($labels | has($key)) as $has |
+        $key != "" and (
+            if $op == "In" then ($values | length) > 0 and $has and any($values[]; . == $labels[$key])
+            elif $op == "NotIn" then ($values | length) > 0 and (($has and any($values[]; . == $labels[$key])) | not)
+            elif $op == "Exists" then ($values | length) == 0 and $has
+            elif $op == "DoesNotExist" then ($values | length) == 0 and ($has | not)
+            else false end));
+
+# clusterMatchesClaimSelector: In, NotIn, Exists and DoesNotExist on cluster
+# claims; an unknown operator does not reject the cluster.
+def claims_match($claims):
+    all((field("matchExpressions") // [])[];
+        (field("key") // "") as $key | (field("operator") // "") as $op |
+        (field("values") // []) as $values |
+        ([$claims[] | select(.name == $key) | .value] | last) as $value |
+        any($claims[]; .name == $key) as $has |
+        if $op == "In" then $has and any($values[]; . == $value)
+        elif $op == "NotIn" then ($has and any($values[]; . == $value)) | not
+        elif $op == "Exists" then $has
+        elif $op == "DoesNotExist" then $has | not
+        else true end);
+
+def predicate_matches($cluster):
+    field("requiredClusterSelector") as $selector |
+    ($selector | field("labelSelector") | labels_match($cluster.labels)) and
+    ($selector | field("claimSelector") | claims_match($cluster.claims));
+
+# IsOpenShiftVendor: a non-empty mcoa-override-vendor annotation decides;
+# otherwise the vendor label, the openshiftVersion label or the
+# id.openshift.io claim.
+def is_openshift:
+    (.annotations["mcoa-override-vendor"] // "") as $override |
+    if $override != "" then $override == "OpenShift"
+    else .labels.vendor == "OpenShift" or (.labels | has("openshiftVersion")) or
+        any(.claims[]; .name == "id.openshift.io")
+    end;
+
+# Clusters expected to render one rule: they have an MCOA addon ManifestWork,
+# an OpenShift vendor, and a match of the rule ConfigMap placement predicates
+# (ORed; no predicates selects every cluster).
+def rule_targets($rule):
+    (.placements[$rule] | placement_predicates) as $predicates |
+    [.clusters[] | . as $cluster |
+     select(.works > 0 and is_openshift and
+         (($predicates | length) == 0 or any($predicates[]; predicate_matches($cluster))))];
+'
+
+# Main program of mcoa_rs_rule_eval; "condition" is defined by the caller.
+MCOA_RS_EVAL_JQ='
+rule_targets($rule) |
+map({name, ok: ([.rules[] | select(.metadata.name == $rule) | .spec.groups[]?] |
+                try condition catch false)}) |
+{targets: map(.name), failed: map(select(.ok != true) | .name)}'
+
+# Conditions for mcoa_rs_rule_eval. Input: the groups of one rule across all
+# MCOA ManifestWorks of one cluster.
+# Every rolling (-5m.rule) group renders $rolling and every daily (-1d.rule or
+# -1d.rules) group renders $daily; at least one of each exists.
+MCOA_RS_INTERVALS_JQ='
+    [.[] | select(.name | test("-5m\\.rule$"))] as $rolling_groups |
+    [.[] | select(.name | test("-1d\\.rules?$"))] as $daily_groups |
+    ($rolling_groups | length) > 0 and ($daily_groups | length) > 0 and
+    all($rolling_groups[]; .interval == $rolling) and all($daily_groups[]; .interval == $daily)'
+# Some expression contains "(<$percentage>/100)".
+MCOA_RS_PERCENTAGE_JQ='
+    any(.[].rules[]?; (.expr // "" | tostring) | contains("(" + $percentage + "/100)"))'
+# Every group named $group renders $interval and has rules; every expression
+# contains $must and not $must_not (each skipped when empty); every record ends
+# in $suffix unless $skip_suffix is "true" or $suffix is empty.
+MCOA_RS_GROUP_JQ='
+    [.[] | select(.name == $group)] as $groups |
+    ($groups | length) > 0 and all($groups[];
+        .interval == $interval and ((.rules // []) | length) > 0 and
+        all(.rules[];
+            (.expr // "" | tostring) as $expr |
+            ($must == "" or ($expr | contains($must))) and
+            ($must_not == "" or ($expr | contains($must_not) | not)) and
+            (.record == null or $skip_suffix == "true" or $suffix == "" or (.record | endswith($suffix)))))'
+# Some rule of group $group (with record $record, unless empty) has an
+# expression that contains $must.
+MCOA_RS_ANY_EXPR_JQ='
+    any(.[] | select(.name == $group) | .rules[]?;
+        ($record == "" or .record == $record) and ((.expr // "" | tostring) | contains($must)))'
+
+# Snapshot what the target-scoped checks need, once per poll: every
+# ManagedCluster, the acm-rs-* PrometheusRules of the MCOA addon ManifestWorks
+# in each cluster namespace, and the placement of every profile ConfigMap.
+# Stdout: {"clusters": [{name, labels, annotations, claims, works, rules}],
+#   "placements": {<rule name>: <parsed placementConfiguration or null>}}.
+#   works counts the cluster's MCOA addon ManifestWorks. A missing ConfigMap
+#   or key, or an unparseable placement, is null: the default placement.
+# Returns: 0 printed; 1 a read failed (callers poll again).
+mcoa_rs_snapshot() {
+    local clusters works stream entry mc cm rule cm_json raw placement
+    clusters=$($KUBE_CLI get managedcluster -o json --request-timeout=10s 2>/dev/null) || return 1
+    stream=$(jq -c '{kind: "clusters", items: [.items[]? | {name: .metadata.name,
+        labels: (.metadata.labels // {}), annotations: (.metadata.annotations // {}),
+        claims: (.status.clusterClaims // [])}]}' <<< "$clusters") || return 1
+    for mc in $(jq -r '.items[]?.metadata.name' <<< "$clusters"); do
+        works=$($KUBE_CLI get manifestwork -n "$mc" -o json --request-timeout=10s 2>/dev/null) || return 1
+        entry=$(jq -c --arg cluster "$mc" --arg pattern "$MCOA_MW_PATTERN" '
+            [.items[]? | select(.metadata.name | contains($pattern))] |
+            {kind: "works", cluster: $cluster, count: length,
+             rules: [.[].spec.workload.manifests[]? |
+                     select(.kind == "PrometheusRule" and (.metadata.name // "" | startswith("acm-rs-")))]}
+        ' <<< "$works") || return 1
+        stream+=$'\n'"$entry"
+    done
+    while IFS= read -r cm; do
+        rule=$(rs_profile_rule_name "$cm") || return 1
+        cm_json=$($KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o json --ignore-not-found \
+            --request-timeout=10s 2>/dev/null) || return 1
+        placement=null
+        if [[ -n "$cm_json" ]] && raw=$(jq -er '.data.placementConfiguration // empty' <<< "$cm_json" 2>/dev/null); then
+            placement=$(rs_rule_config_to_json "$raw" 2>/dev/null) || placement=null
+        fi
+        entry=$(jq -cn --arg rule "$rule" --argjson placement "$placement" \
+            '{kind: "placement", rule: $rule, value: $placement}') || return 1
+        stream+=$'\n'"$entry"
+    done < <(rs_profile_configmap_names)
+    jq -cs '
+        (map(select(.kind == "works") | {key: .cluster, value: .}) | from_entries) as $works |
+        {clusters: [.[] | select(.kind == "clusters") | .items[] |
+                    . + {works: ($works[.name].count // 0), rules: ($works[.name].rules // [])}],
+         placements: (map(select(.kind == "placement") | {key: .rule, value: .value}) | from_entries)}
+    ' <<< "$stream"
+}
+
+# Print mcoa_rs_snapshot for a one-shot check, trying up to 3 times 10s apart
+# so one transient API error does not fail the check. (wait_until polls call
+# mcoa_rs_snapshot directly: the next poll is their retry.)
+# Returns: 0 printed; 1 every attempt failed.
+mcoa_rs_snapshot_retry() {
+    local attempt snapshot
+    for attempt in 1 2 3; do
+        if snapshot=$(mcoa_rs_snapshot); then
+            printf '%s\n' "$snapshot"
+            return 0
+        fi
+        [[ $attempt -lt 3 ]] && sleep 10
+    done
+    return 1
+}
+
+# Evaluate a condition on every expected target of one right-sizing rule.
+# Args: snapshot (from mcoa_rs_snapshot), rule name, jq condition (one of the
+#   MCOA_RS_*_JQ conditions), then extra jq arguments such as --arg name value.
+#   A condition that errors counts as false for that cluster.
+# Stdout: {"targets": [cluster...], "failed": [cluster...]}.
+# Returns: 0 evaluated; 1 jq failed.
+mcoa_rs_rule_eval() {
+    local snapshot="$1" rule="$2" condition="$3"
+    shift 3
+    jq -c --arg rule "$rule" "$@" \
+        "$MCOA_RS_TARGETS_JQ def condition: $condition; $MCOA_RS_EVAL_JQ" <<< "$snapshot"
+}
+
+# Succeed when a rule has at least one expected target and the condition holds
+# on each one. Args: as mcoa_rs_rule_eval. No output.
+mcoa_rs_rule_ok() {
+    local result
+    result=$(mcoa_rs_rule_eval "$@" 2>/dev/null) || return 1
+    jq -e '(.targets | length) > 0 and (.failed | length) == 0' <<< "$result" >/dev/null
+}
+
+# The capability probe condition: every expected target of
+# acm-rs-namespace-prometheus-rules renders the percentage and the intervals.
+# Args: percentage, rolling interval, daily interval. Polled through wait_until.
+# Returns: 0 all targets match; 1 a read failed, no target, or a mismatch.
+mcoa_manifestwork_has_values() {
+    local snapshot
+    snapshot=$(mcoa_rs_snapshot) || return 1
+    mcoa_rs_rule_ok "$snapshot" acm-rs-namespace-prometheus-rules \
+        "($MCOA_RS_PERCENTAGE_JQ) and ($MCOA_RS_INTERVALS_JQ)" \
+        --arg percentage "$1" --arg rolling "$2" --arg daily "$3"
+}
+
+# Succeed when every expected target of one rule renders the given intervals.
+# Args: rule name, rolling interval, daily interval.
+mcoa_manifestwork_rule_has_intervals() {
+    mcoa_manifestwork_rules_have_intervals "$2" "$3" "$1"
+}
+
+# Succeed when every expected target of each rule renders the rolling interval
+# on all its -5m.rule groups and the daily interval on all its -1d.rule(s)
+# groups. Args: rolling interval, daily interval, rule name(s). Polled through
+# wait_until. Returns: 0 all match; 1 a read failed, a rule has no target, or
+# a target is missing a group or renders another interval.
+mcoa_manifestwork_rules_have_intervals() {
+    local rolling="$1" daily="$2" snapshot rule
+    shift 2
+    [[ "$#" -gt 0 ]] || return 1
+    snapshot=$(mcoa_rs_snapshot) || return 1
+    for rule in "$@"; do
+        mcoa_rs_rule_ok "$snapshot" "$rule" "$MCOA_RS_INTERVALS_JQ" \
+            --arg rolling "$rolling" --arg daily "$daily" || return 1
+    done
+}
+
+# Succeed when every expected target of a rule renders "(<percentage>/100)" in
+# an expression. Args: rule name, percentage. Polled through wait_until.
+mcoa_manifestwork_rule_has_percentage() {
+    local snapshot
+    snapshot=$(mcoa_rs_snapshot) || return 1
+    mcoa_rs_rule_ok "$snapshot" "$1" "$MCOA_RS_PERCENTAGE_JQ" --arg percentage "$2"
+}
+
+# Check one rule group on every expected target and log the result: the group
+# exists, renders the interval, has rules, and its expressions/records match.
+# Args: snapshot (from mcoa_rs_snapshot), rule, group, interval, text every
+#   expression must contain (or ""), text no expression may contain (or ""),
+#   "true" to skip the record suffix check, record suffix (or "").
+# Returns: 0 all targets pass; 1 otherwise (failing targets are logged).
+mcoa_rule_group_assert() {
+    local snapshot="$1" rule_name="$2" group_name="$3" expected_interval="$4" must_contain="${5:-}" must_not_contain="${6:-}" virt_cpu="${7:-false}" record_suffix="${8:-}"
+    local result
+    if ! result=$(mcoa_rs_rule_eval "$snapshot" "$rule_name" "$MCOA_RS_GROUP_JQ" \
+        --arg group "$group_name" --arg interval "$expected_interval" --arg must "$must_contain" \
+        --arg must_not "$must_not_contain" --arg skip_suffix "$virt_cpu" --arg suffix "$record_suffix" 2>/dev/null); then
+        log_error "  $rule_name/$group_name: could not evaluate the MCOA ManifestWork snapshot"
+        return 1
+    fi
+    if jq -e '(.targets | length) > 0 and (.failed | length) == 0' <<< "$result" >/dev/null; then
+        log_success "  $rule_name/$group_name: interval=$expected_interval on $(jq -r '.targets | join(", ")' <<< "$result")"
+        return 0
+    fi
+    log_error "  $rule_name/$group_name: expected interval=$expected_interval and rule content not found on: $(jq -r '
+        if (.targets | length) == 0 then "no expected target" else .failed | join(", ") end' <<< "$result")"
+    return 1
+}
+
+# Succeed when, on every expected target, some rule of the group (with the
+# record name, if given) has an expression containing the text.
+# Args: snapshot (from mcoa_rs_snapshot), rule, group, text, record name (optional).
+mcoa_rule_group_any_expr_ok() {
+    mcoa_rs_rule_ok "$1" "$2" "$MCOA_RS_ANY_EXPR_JQ" \
+        --arg group "$3" --arg must "$4" --arg record "${5:-}"
+}
+
+# Succeed when a key of an RS ConfigMap's prometheusRuleConfig equals a value.
+# Lists compare as compact JSON. Args: ConfigMap, key, expected value.
+# Polled through wait_until.
+wait_rs_config_value() {
+    local cm="$1" key="$2" expected="$3" actual
+    actual=$(rs_rule_config_get "$(rs_rule_config_from_cluster "$cm" "$OBS_NAMESPACE" 2>/dev/null || true)" "$key" 2>/dev/null || true)
+    [[ "$actual" == "$expected" ]]
+}
+
+# Succeed when the last 500 MCOA log lines contain a fixed string. Args: text.
+mcoa_log_contains() {
+    $KUBE_CLI logs deployment/"$MCOA_DEPLOY" -n "$OBS_NAMESPACE" --tail=500 2>/dev/null | \
+        grep -F "$1" >/dev/null
+}
+
+# Probe whether the deployed MCOA renders evaluation intervals. Temporarily sets
+# recommendationPercentage=125, evaluationInterval=10m and
+# evaluationInterval1d=30m in rs-namespace-config, polls up to
+# TIMEOUT_RS_INTERVAL_PROPAGATION until every namespace target renders all
+# three, then restores the exact original blob (also on timeout).
+# Cluster changes: patches rs-namespace-config, then restores it.
+# Globals: caches the answer in RS_EVAL_INTERVAL_SUPPORT (yes|no; unchanged
+#   when a ConfigMap change failed); sets PHASE_FAIL_REASON on failure.
+# Returns: 0 supported; 1 not supported, timed out, or a ConfigMap change failed.
+rs_eval_interval_probe() {
+    local original updated supported=false
+    original=$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || echo "")
+    [[ -n "$original" ]] || { PHASE_FAIL_REASON="rs-namespace-config has no prometheusRuleConfig"; return 1; }
+    if ! updated=$(rs_rule_config_set "$original" recommendationPercentage 125) || \
+       ! updated=$(rs_rule_config_set "$updated" evaluationInterval 10m) || \
+       ! updated=$(rs_rule_config_set "$updated" evaluationInterval1d 30m); then
+        PHASE_FAIL_REASON="Could not build the MCOA capability probe configuration"
+        return 1
+    fi
+    if ! patch_rs_rule_config_blob rs-namespace-config "$updated"; then
+        restore_rs_rule_config rs-namespace-config "$original" || true
+        PHASE_FAIL_REASON="Could not write the MCOA capability probe configuration"
+        return 1
+    fi
+
+    if wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "MCOA capability probe" \
+        mcoa_manifestwork_has_values 125 10m 30m; then
+        supported=true
+    fi
+
+    # Restore the exact blob even when the probe fails. This also makes a
+    # standalone 10b/10c/10d probe safe to interrupt.
+    if ! restore_rs_rule_config rs-namespace-config "$original"; then
+        PHASE_FAIL_REASON="MCOA capability probe could not restore rs-namespace-config"
+        return 1
+    fi
+    if [[ "$supported" != "true" ]]; then
+        RS_EVAL_INTERVAL_SUPPORT="no"
+        PHASE_FAIL_REASON="MCOA capability probe timed out before the sentinel and intervals converged"
+        return 1
+    fi
+    RS_EVAL_INTERVAL_SUPPORT="yes"
+    return 0
+}
+
+# Gate and prepare an evaluation interval phase (10b-10d). Checks the release
+# and yq v4, makes sure MCO runs in MCOA mode with both right-sizing
+# features enabled, captures the original feature flags and ConfigMaps for
+# restoration, and runs rs_eval_interval_probe once per run.
+# Cluster changes: may switch to MCOA mode and enable both right-sizing
+#   features; e2e_on_exit restores the captured feature flags and ConfigMaps
+#   but leaves the mode as it is.
+# Globals: sets PHASE_SKIP_REASON or PHASE_FAIL_REASON; reads and, through the
+#   probe, sets RS_EVAL_INTERVAL_SUPPORT.
+# Returns: 0 run the phase; 1 fail it; 2 skip it (pass the status on with
+#   `rs_eval_interval_gate || return $?`).
+rs_eval_interval_gate() {
+    local supported_release=false version_context
+    if [[ "$DATA_PLANE" == "true" ]]; then
+        PHASE_SKIP_REASON="Evaluation interval phases are skipped with --data-plane to avoid interval churn before data-plane checks"
+        return 2
+    fi
+    if [[ -n "$RS_MCH_VERSION" ]]; then
+        release_at_least 5.1 && supported_release=true
+    elif [[ "$RS_RELEASE" == "5.1" ]]; then
+        # An explicit --release 5.1 is the only opt-in when version detection
+        # is intentionally bypassed. It selects these tests; the probe still
+        # checks whether the deployed MCOA actually supports the feature.
+        supported_release=true
+    fi
+    if [[ "$supported_release" != "true" ]]; then
+        if [[ -n "$RS_MCH_VERSION" ]]; then
+            version_context="detected MCH $RS_MCH_VERSION"
+        else
+            version_context="MCH version unavailable or detection overridden (RS_RELEASE=$RS_RELEASE)"
+        fi
+        PHASE_SKIP_REASON="Evaluation interval tests require ACM 5.1 or later or explicit --release 5.1; $version_context. Custom image overrides do not bypass this release gate"
+        return 2
+    fi
+    if ! rs_have_yq; then
+        PHASE_FAIL_REASON="Phases 10b-10d need yq v4 to edit the YAML prometheusRuleConfig (brew install yq)"
+        return 1
+    fi
+    ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
+    ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
+    capture_rs_feature_state || { PHASE_FAIL_REASON="Could not capture the original right-sizing feature state"; return 1; }
+    patch_rs_features true true || { PHASE_FAIL_REASON="Could not enable namespace and virtualization right-sizing"; return 1; }
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS ConfigMap availability" \
+        resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "virtualization RS ConfigMap availability" \
+        resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || true
+    capture_rs_rule_configs
+
+    if [[ "$RS_EVAL_INTERVAL_SUPPORT" == "unknown" ]]; then
+        # The release gate runs first; probe only on ACM >= 5.1 or after an
+        # explicit --release 5.1 override.
+        rs_eval_interval_probe || return 1
+    fi
+
+    if [[ "$RS_EVAL_INTERVAL_SUPPORT" == "no" ]]; then
+        PHASE_FAIL_REASON="ACM ${RS_MCH_VERSION:-$RS_RELEASE} is expected to support evaluation intervals, but the deployed MCOA did not propagate them"
+        return 1
+    fi
+    return 0
 }
 
 cleanup_stuck_mcoa_mw() {
@@ -691,6 +1144,24 @@ verify_perses_flags() {
     fi
 }
 
+# Capture the original right-sizing feature flags once per run, so
+# e2e_on_exit can restore them.
+# Globals: sets E2E_CAPTURED_NS_FEATURE, E2E_CAPTURED_VIRT_FEATURE and
+#   E2E_CAPTURED_FEATURES_SET (true once captured).
+# Returns: 0 captured (now or earlier); 1 a flag is not set to true or false.
+capture_rs_feature_state() {
+    [[ "$E2E_CAPTURED_FEATURES_SET" == "true" ]] && return 0
+    E2E_CAPTURED_NS_FEATURE=$(get_resource_field mco "$MCO_NAME" "" \
+        '{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || true)
+    E2E_CAPTURED_VIRT_FEATURE=$(get_resource_field mco "$MCO_NAME" "" \
+        '{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || true)
+    if [[ "$E2E_CAPTURED_NS_FEATURE" =~ ^(true|false)$ && "$E2E_CAPTURED_VIRT_FEATURE" =~ ^(true|false)$ ]]; then
+        E2E_CAPTURED_FEATURES_SET=true
+        return 0
+    fi
+    return 1
+}
+
 patch_rs_namespace_binding() {
     local ns_binding="$1" virt_binding="$2"
     kube_retry $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p "{
@@ -705,6 +1176,179 @@ patch_rs_namespace_binding() {
             }
         }
     }"
+}
+
+# Set one top-level key of an RS ConfigMap's prometheusRuleConfig and keep the
+# other keys. Args: ConfigMap, key, value (YAML-typed: 125 is a number, [a] a
+# list). Cluster changes: patches the ConfigMap.
+# Returns: 0 patched; 1 the read, the edit (needs yq v4) or the patch failed.
+patch_rs_rule_config() {
+    local cm="$1" key="$2" value="$3" current updated
+    current=$(rs_rule_config_from_cluster "$cm" "$OBS_NAMESPACE") || return 1
+    updated=$(rs_rule_config_set "$current" "$key" "$value") || return 1
+    patch_rs_rule_config_blob "$cm" "$updated"
+}
+
+# Set evaluationInterval and evaluationInterval1d of an RS ConfigMap in one
+# patch, so MCOA never reconciles a state with only one of them changed.
+# Args: ConfigMap, rolling interval, daily interval.
+# Cluster changes: patches the ConfigMap.
+# Returns: 0 patched; 1 the read, the edit or the patch failed.
+patch_rs_intervals() {
+    local cm="$1" rolling="$2" daily="$3" blob
+    blob=$(rs_rule_config_from_cluster "$cm" "$OBS_NAMESPACE") || return 1
+    blob=$(rs_rule_config_set "$blob" evaluationInterval "$rolling") || return 1
+    blob=$(rs_rule_config_set "$blob" evaluationInterval1d "$daily") || return 1
+    patch_rs_rule_config_blob "$cm" "$blob"
+}
+
+# Replace the prometheusRuleConfig of an RS ConfigMap with a blob.
+# Args: ConfigMap, blob. Cluster changes: patches the ConfigMap.
+# Returns: the patch status.
+patch_rs_rule_config_blob() {
+    local cm="$1" updated="$2" patch
+    patch=$(jq -n --arg config "$updated" \
+        '{data: {prometheusRuleConfig: $config}}')
+    kube_retry $KUBE_CLI patch configmap "$cm" -n "$OBS_NAMESPACE" \
+        --type=merge -p "$patch" --request-timeout=15s
+}
+
+# Set one data key of an RS ConfigMap, such as placementConfiguration.
+# Args: ConfigMap, key, value. Cluster changes: patches the ConfigMap.
+# Returns: the patch status.
+patch_rs_config_data() {
+    local cm="$1" key="$2" value="$3" patch
+    patch=$(jq -n --arg key "$key" --arg value "$value" \
+        '{data: {($key): $value}}')
+    kube_retry $KUBE_CLI patch configmap "$cm" -n "$OBS_NAMESPACE" \
+        --type=merge -p "$patch" --request-timeout=15s
+}
+
+# Remove one data key from an RS ConfigMap. Args: ConfigMap, key.
+# Cluster changes: patches the ConfigMap. Returns: the patch status.
+unset_rs_config_data() {
+    local cm="$1" key="$2" patch
+    patch=$(jq -n --arg key "$key" '{data: {($key): null}}')
+    kube_retry $KUBE_CLI patch configmap "$cm" -n "$OBS_NAMESPACE" \
+        --type=merge -p "$patch" --request-timeout=15s
+}
+
+# Write a captured prometheusRuleConfig back to an RS ConfigMap. An empty blob
+# (nothing captured) is a no-op. Args: ConfigMap, blob.
+# Cluster changes: patches the ConfigMap.
+# Returns: 0 restored or nothing to restore; non-zero the patch failed.
+restore_rs_rule_config() {
+    [[ -n "$2" ]] || return 0
+    patch_rs_rule_config_blob "$1" "$2"
+}
+
+# Capture the prometheusRuleConfig and placementConfiguration of both RS
+# ConfigMaps once per run. Each value is taken the first time its ConfigMap
+# exists, so later phases never overwrite the original.
+# Globals: sets E2E_CAPTURED_{NS,VIRT}_RULE_CONFIG,
+#   E2E_CAPTURED_{NS,VIRT}_PLACEMENT and E2E_CAPTURED_{NS,VIRT}_PLACEMENT_SET
+#   (true once captured; an empty placement means the key was absent).
+capture_rs_rule_configs() {
+    if [[ -z "$E2E_CAPTURED_NS_RULE_CONFIG" ]] && resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_NS_RULE_CONFIG=$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" || true)
+    fi
+    if [[ -z "$E2E_CAPTURED_VIRT_RULE_CONFIG" ]] && resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_VIRT_RULE_CONFIG=$(rs_rule_config_from_cluster rs-virt-config "$OBS_NAMESPACE" || true)
+    fi
+    if [[ "$E2E_CAPTURED_NS_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_NS_PLACEMENT=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}' 2>/dev/null || true)
+        E2E_CAPTURED_NS_PLACEMENT_SET=true
+    fi
+    if [[ "$E2E_CAPTURED_VIRT_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_VIRT_PLACEMENT=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}' 2>/dev/null || true)
+        E2E_CAPTURED_VIRT_PLACEMENT_SET=true
+    fi
+}
+
+# Restore the captured prometheusRuleConfig and placementConfiguration of each
+# RS ConfigMap that exists now. A missing ConfigMap is skipped;
+# restore_captured_rs_state waits for its recreation first.
+# Cluster changes: patches the RS ConfigMaps.
+# Globals: reads the E2E_CAPTURED_* ConfigMap values.
+# Returns: 0 restored or nothing captured; 1 a restore failed (logged).
+restore_captured_rs_configs() {
+    local cm rule_config placement placement_set rc=0
+    for cm in rs-namespace-config rs-virt-config; do
+        if [[ "$cm" == "rs-namespace-config" ]]; then
+            rule_config="${E2E_CAPTURED_NS_RULE_CONFIG:-}"
+            placement="${E2E_CAPTURED_NS_PLACEMENT:-}"
+            placement_set="${E2E_CAPTURED_NS_PLACEMENT_SET:-false}"
+        else
+            rule_config="${E2E_CAPTURED_VIRT_RULE_CONFIG:-}"
+            placement="${E2E_CAPTURED_VIRT_PLACEMENT:-}"
+            placement_set="${E2E_CAPTURED_VIRT_PLACEMENT_SET:-false}"
+        fi
+        [[ -n "$rule_config" || "$placement_set" == "true" ]] || continue
+        resource_exists configmap "$cm" "${OBS_NAMESPACE:-}" || continue
+        if ! restore_rs_rule_config "$cm" "$rule_config" >/dev/null 2>&1; then
+            log_warn "Could not restore the captured prometheusRuleConfig of $cm"
+            rc=1
+        fi
+        [[ "$placement_set" == "true" ]] || continue
+        if [[ -n "$placement" ]]; then
+            if ! patch_rs_config_data "$cm" placementConfiguration "$placement" >/dev/null 2>&1; then
+                log_warn "Could not restore the captured placementConfiguration of $cm"
+                rc=1
+            fi
+        elif ! unset_rs_config_data "$cm" placementConfiguration >/dev/null 2>&1; then
+            log_warn "Could not remove placementConfiguration from $cm (it had none)"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Restore everything the right-sizing phases captured, in an order that
+# survives a deleted ConfigMap (10d deletes rs-namespace-config): the feature
+# flags first, so MCO recreates the ConfigMaps of originally enabled features,
+# then the captured prometheusRuleConfig and placementConfiguration of each.
+# Waits up to TIMEOUT_E2E_RECONCILE for each ConfigMap that must be recreated.
+# Cluster changes: patches the MCO CR and the RS ConfigMaps; changes nothing
+#   when nothing was captured.
+# Globals: reads E2E_CAPTURED_*.
+# Returns: 0 always; failures are logged as warnings.
+restore_captured_rs_state() {
+    local cm enabled
+    if [[ "${E2E_CAPTURED_FEATURES_SET:-false}" == "true" ]] && resource_exists mco "$MCO_NAME"; then
+        if patch_rs_features "$E2E_CAPTURED_NS_FEATURE" "$E2E_CAPTURED_VIRT_FEATURE" >/dev/null 2>&1; then
+            for cm in rs-namespace-config rs-virt-config; do
+                if [[ "$cm" == "rs-namespace-config" ]]; then
+                    enabled="$E2E_CAPTURED_NS_FEATURE"
+                else
+                    enabled="$E2E_CAPTURED_VIRT_FEATURE"
+                fi
+                [[ "$enabled" == "true" ]] || continue
+                resource_exists configmap "$cm" "${OBS_NAMESPACE:-}" && continue
+                wait_until "$TIMEOUT_E2E_RECONCILE" 5 "Recreating $cm for cleanup" \
+                    resource_exists configmap "$cm" "${OBS_NAMESPACE:-}" || \
+                    log_warn "$cm was not recreated; its captured configuration could not be restored"
+            done
+        else
+            log_warn "Could not restore the captured right-sizing feature state"
+        fi
+    fi
+    restore_captured_rs_configs || true
+    return 0
+}
+
+# Fail an interval phase whose setup step failed. Restores the captured RS
+# ConfigMap contents right away (best-effort) so later phases start from the
+# original configuration; e2e_on_exit restores them again, with the feature
+# flags, when the run ends.
+# Args: failure reason.
+# Globals: sets PHASE_FAIL_REASON.
+# Returns: 1 always. Use: step || { rs_interval_phase_abort "reason"; return 1; }
+rs_interval_phase_abort() {
+    restore_captured_rs_configs || true
+    PHASE_FAIL_REASON="$1"
+    return 1
 }
 
 ensure_mode() {
@@ -1068,7 +1712,7 @@ discover_thanos_endpoint() {
     $KUBE_CLI port-forward svc/observability-thanos-query-frontend \
         -n "$OBS_NAMESPACE" 9090:9090 &>/dev/null &
     THANOS_PF_PID=$!
-    trap 'stop_thanos_port_forward; $KUBE_CLI config use-context "$ORIGINAL_CONTEXT" &>/dev/null 2>&1 || true' EXIT
+    trap e2e_on_exit EXIT
     sleep 3
     if kill -0 "$THANOS_PF_PID" 2>/dev/null; then
         THANOS_URL="http://localhost:9090"
@@ -1082,7 +1726,39 @@ stop_thanos_port_forward() {
     if [[ -n "$THANOS_PF_PID" ]]; then
         kill "$THANOS_PF_PID" 2>/dev/null || true
         THANOS_PF_PID=""
+        THANOS_URL=""   # the forward is gone; the next phase must rediscover the endpoint
     fi
+}
+
+# "context|namespace|vm" while phase 21b has a VM stopped, so e2e_on_exit can restart it.
+E2E_STOPPED_VM=""
+
+# Single EXIT handler. Restores a pending 10p profile capture first (UID-checked
+# prometheusRuleConfig only), then the right-sizing state the other phases captured
+# (feature flags first, then each RS ConfigMap's prometheusRuleConfig and
+# placementConfiguration; see restore_captured_rs_state), restarts a VM that phase
+# 21b left stopped (patch only, no wait), stops the Thanos port-forward and restores
+# the original kubeconfig context. Runs on normal exit, on a `set -u` abort, on
+# Ctrl-C and on SIGTERM (not on SIGKILL). The right-sizing restore can wait up to
+# TIMEOUT_E2E_RECONCILE for a recreated ConfigMap; the rest always runs.
+e2e_on_exit() {
+    e2e_profile_restore || log_warn "Profile cleanup failed; restore the original ConfigMap before another run"
+    restore_captured_rs_state || true
+    if [[ -n "${E2E_STOPPED_VM:-}" ]]; then
+        local ctx ns vm
+        IFS='|' read -r ctx ns vm <<< "$E2E_STOPPED_VM"
+        E2E_STOPPED_VM=""
+        if ! $KUBE_CLI --context="$ctx" --request-timeout=10s get vm "$vm" -n "$ns" &>/dev/null; then
+            log_warn "VM $vm on $ctx was left stopped by phase 21b but cannot be read (deleted?)"
+        elif $KUBE_CLI --context="$ctx" --request-timeout=10s patch vm "$vm" -n "$ns" \
+                --type=merge -p '{"spec":{"running":true}}' &>/dev/null; then
+            log_warn "Restarted VM $vm on $ctx (phase 21b was interrupted while it was stopped)"
+        else
+            log_error "Could not restart VM $vm on $ctx (if it still exists) — set spec.running=true on it"
+        fi
+    fi
+    stop_thanos_port_forward
+    $KUBE_CLI config use-context "${ORIGINAL_CONTEXT:-}" &>/dev/null 2>&1 || true
 }
 
 SPOKE_THANOS_HOST=""
@@ -1222,6 +1898,91 @@ thanos_query_promql() {
         [[ $attempt -lt 3 ]] && sleep 10
     done
     echo "$value"
+}
+
+# Hub Thanos clock minus the local clock, in seconds. Set once per run by e2e_sync_clock.
+E2E_CLOCK_OFFSET=""
+
+# Reads the hub Thanos clock once (an instant vector(time()) is evaluated at the server's "now"),
+# so query windows use the hub's time rather than this machine's. Returns 1 when no number comes
+# back: the endpoint answered but returned no data (token/RBAC?).
+e2e_sync_clock() {
+    [[ -n "$E2E_CLOCK_OFFSET" ]] && return 0
+    local local_now server
+    local_now=$(date +%s)
+    server=$(thanos_query_promql 'vector(time())')
+    [[ "$server" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+    E2E_CLOCK_OFFSET=$(( ${server%.*} - local_now ))
+    if [[ ${E2E_CLOCK_OFFSET#-} -gt 30 ]]; then
+        log_warn "  Local clock differs from the hub by ${E2E_CLOCK_OFFSET}s — using hub time"
+    fi
+    return 0
+}
+
+e2e_now() { echo $(( $(date +%s) + ${E2E_CLOCK_OFFSET:-0} )); }
+
+# Hub "now" rounded down to a multiple of the step. Sending an end that is already aligned keeps
+# the query-frontend's step alignment from moving it, so @ end() is evaluated exactly there.
+aligned_now() {
+    local step="${1:-60}"
+    echo $(( $(e2e_now) / step * step ))
+}
+
+# Range query (/api/v1/query_range). Prints the result matrix (.data.result) as compact JSON.
+# Returns 1 when the query fails, logging the HTTP code, curl exit code, errorType and the start of
+# the error (never headers or the token). Retries transient failures, never bad_data.
+# An empty matrix is only as trustworthy as the query path: rbac-query-proxy answers some auth
+# pre-check failures with status "success" and no data, so a check that expects "no data" must use
+# a sentinel such as "or vector(-1)".
+thanos_query_range() {
+    local query="${1:-}" start="${2:-}" end="${3:-}" step="${4:-60}"
+    local -a curl_args=(-sk --connect-timeout 10 --max-time 60 -w '\n%{http_code}')
+    [[ -n "${THANOS_TOKEN:-}" ]] && curl_args+=(-H "Authorization: Bearer $THANOS_TOKEN")
+
+    local attempt out rc http body status="" etype=""
+    for attempt in 1 2 3; do
+        out=$(curl "${curl_args[@]}" "${THANOS_URL}/api/v1/query_range" \
+            --data-urlencode "query=${query}" \
+            --data-urlencode "start=${start}" \
+            --data-urlencode "end=${end}" \
+            --data-urlencode "step=${step}" \
+            --data-urlencode "partial_response=false" 2>/dev/null) && rc=0 || rc=$?
+        http=${out##*$'\n'}
+        body=${out%$'\n'*}
+        status=$(jq -r '.status // empty' <<< "$body" 2>/dev/null) || status=""
+        [[ "$status" == "success" ]] && break
+        etype=$(jq -r '.errorType // empty' <<< "$body" 2>/dev/null) || etype=""
+        [[ "$etype" == "bad_data" ]] && break
+        [[ $attempt -lt 3 ]] && sleep 10
+    done
+    if [[ "$status" != "success" ]]; then
+        log_error "    query_range failed (http=${http:-none} curl_rc=$rc${etype:+ errorType=$etype}): $(jq -r '(.error // "")[0:300]' <<< "$body" 2>/dev/null)"
+        return 1
+    fi
+    local warnings
+    warnings=$(jq -r '(.warnings // []) | join("; ")' <<< "$body" 2>/dev/null) || warnings=""
+    [[ -n "$warnings" ]] && log_warn "    query_range warnings: $warnings" >&2
+    jq -c '.data.result' <<< "$body"
+}
+
+# Last non-null point of the first series — what a Perses StatChart with "last-number" shows.
+# Prints nothing when there is no data.
+range_last() { jq -r '.[0].values[-1][1] // empty' <<< "${1:-}" 2>/dev/null || true; }
+
+# Classifies the matrix of "(<query>) or vector(-1)": ok (one series, every point -1), stale (one
+# series with real values), multi (more than one series) or empty (no series: the query path
+# returned nothing even for vector(-1)).
+sentinel_state() {
+    [[ -n "${1:-}" ]] || { echo "empty"; return 0; }
+    jq -r 'if length == 0 then "empty"
+           elif length > 1 then "multi"
+           elif (.[0].values | length) > 0 and all(.[0].values[]; .[1] == "-1") then "ok"
+           else "stale" end' <<< "$1" 2>/dev/null || echo "empty"
+}
+
+# Last point of a sentinel matrix that is not the sentinel -1 (the value a stale panel shows).
+sentinel_last_value() {
+    jq -r '[.[0].values[]? | select(.[1] != "-1")][-1][1] // empty' <<< "${1:-}" 2>/dev/null || true
 }
 
 thanos_metric_exists() {
@@ -2602,6 +3363,14 @@ phase_7() {
 # Phase 8: Placement Filter
 # =============================================================================
 
+# Phase 8: a placement filter in rs-namespace-config limits the namespace
+# PrometheusRules to one labeled spoke and leaves the virtualization rules in
+# place; resetting it restores the default cluster set. MCOA is restarted as a
+# fallback when it does not pick up a ConfigMap change within 60s.
+# Cluster changes: may switch to MCOA mode; labels a spoke rs-e2e-filter=selected
+#   (removed again) and rewrites placementConfiguration, ending with the
+#   default placement.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_8() {
     if release_is_216; then
         PHASE_SKIP_REASON="Not applicable to ACM 2.16 (MCO-only; no MCOA support)"
@@ -2663,7 +3432,7 @@ PLACEMENTEOF
         auto_detected=true
         log_success "MCOA auto-detected ConfigMap change"
     else
-        log_warn "MCOA did not auto-detect ConfigMap change (same limitation as phase 10)"
+        log_warn "MCOA did not auto-detect ConfigMap change (same limitation as phase 10a)"
         log_substep "Restarting MCOA addon manager as fallback"
         kube_retry $KUBE_CLI rollout restart deployment/$MCOA_DEPLOY -n "$OBS_NAMESPACE" 2>/dev/null || true
         $KUBE_CLI rollout status deployment/$MCOA_DEPLOY \
@@ -3089,26 +3858,38 @@ phase_9f() {
 }
 
 # =============================================================================
-# Phase 4 & 10: ConfigMap Propagation
+# Phase 4 & 10a: ConfigMap Propagation
 # =============================================================================
 
+# Phase 4 (MCO mode): recommendationPercentage=120 in rs-namespace-config must
+# reach the PrometheusRule in rs-prom-rules-policy as "(120/100)". Not
+# applicable to ACM 5.0 (MCOA only; see phase 10a). Fails before any cluster
+# change when yq v4 is missing.
+# Cluster changes: may switch to MCO mode; edits rs-namespace-config through the
+#   shared prometheusRuleConfig helpers, then writes back the run's original.
+# Globals: captures the E2E_CAPTURED_* originals once per run
+#   (capture_rs_rule_configs); sets CURRENT_MODE=mco.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_4() {
     if release_is_50; then
-        PHASE_SKIP_REASON="Not applicable to ACM 5.0 (MCOA-only; ConfigMap propagation via phase 10)"
+        PHASE_SKIP_REASON="Not applicable to ACM 5.0 (MCOA-only; ConfigMap propagation via phase 10a)"
         return 2
+    fi
+    if ! rs_have_yq; then
+        PHASE_FAIL_REASON="Phase 4 needs yq v4 to edit the YAML prometheusRuleConfig (brew install yq)"
+        return 1
     fi
     local errors=0
 
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
-    log_substep "Modifying rs-namespace-config: recommendationPercentage 110 -> 120"
-    # MCO stores prometheusRuleConfig as YAML; MCOA stores it as JSON.
-    # Handle both: try JSON parse first, fall back to YAML gsub.
-    local _json
-    _json=$(kube_retry $KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" -o json | \
-        jq '.data.prometheusRuleConfig |= (. as $v | try ($v | fromjson | .recommendationPercentage = 120 | tojson) catch ($v | gsub("recommendationPercentage: 110"; "recommendationPercentage: 120")))')
-    kube_apply_json "$_json"
+    capture_rs_rule_configs
+    log_substep "Modifying rs-namespace-config: recommendationPercentage -> 120"
+    patch_rs_rule_config rs-namespace-config recommendationPercentage 120 || {
+        PHASE_FAIL_REASON="Could not update rs-namespace-config"
+        return 1
+    }
 
     # MCO renders the percentage in PrometheusRule expr as "(120/100)".
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "Policy update" \
@@ -3124,10 +3905,8 @@ phase_4() {
         ((errors++)) || true
     fi
 
-    log_substep "Reverting: recommendationPercentage 120 -> 110"
-    _json=$(kube_retry $KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" -o json | \
-        jq '.data.prometheusRuleConfig |= (. as $v | try ($v | fromjson | .recommendationPercentage = 110 | tojson) catch ($v | gsub("recommendationPercentage: 120"; "recommendationPercentage: 110")))')
-    kube_apply_json "$_json"
+    log_substep "Restoring the captured rs-namespace-config"
+    restore_rs_rule_config rs-namespace-config "$E2E_CAPTURED_NS_RULE_CONFIG" || ((errors++)) || true
 
     CURRENT_MODE="mco"
 
@@ -3138,23 +3917,35 @@ phase_4() {
     return 0
 }
 
-phase_10() {
+# Phase 10a (MCOA mode; was phase 10): recommendationPercentage=120 in
+# rs-namespace-config must reach a PrometheusRule in an MCOA ManifestWork as
+# "(120/100)". Not applicable to ACM 2.16 (MCO only). Fails before any cluster
+# change when yq v4 is missing.
+# Cluster changes: may switch to MCOA mode; edits rs-namespace-config through
+#   the shared prometheusRuleConfig helpers, then writes back the run's original.
+# Globals: captures the E2E_CAPTURED_* originals once per run
+#   (capture_rs_rule_configs); sets CURRENT_MODE=mcoa.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
+phase_10a() {
     if release_is_216; then
         PHASE_SKIP_REASON="Not applicable to ACM 2.16 (MCO-only; no MCOA support)"
         return 2
+    fi
+    if ! rs_have_yq; then
+        PHASE_FAIL_REASON="Phase 10a needs yq v4 to edit the YAML prometheusRuleConfig (brew install yq)"
+        return 1
     fi
     local errors=0
 
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
-    log_substep "Modifying rs-namespace-config: recommendationPercentage 110 -> 120"
-    # MCO stores prometheusRuleConfig as YAML; MCOA stores it as JSON.
-    # Handle both: try JSON parse first, fall back to YAML gsub.
-    local _json
-    _json=$(kube_retry $KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" -o json | \
-        jq '.data.prometheusRuleConfig |= (. as $v | try ($v | fromjson | .recommendationPercentage = 120 | tojson) catch ($v | gsub("recommendationPercentage: 110"; "recommendationPercentage: 120")))')
-    kube_apply_json "$_json"
+    capture_rs_rule_configs
+    log_substep "Modifying rs-namespace-config: recommendationPercentage -> 120"
+    patch_rs_rule_config rs-namespace-config recommendationPercentage 120 || {
+        PHASE_FAIL_REASON="Could not update rs-namespace-config"
+        return 1
+    }
 
     # MCOA Watcher watches RS ConfigMaps and calls addonManager.Trigger() for all clusters.
     # The percentage appears in PrometheusRule expr as "(120/100)".
@@ -3180,10 +3971,8 @@ phase_10() {
         ((errors++)) || true
     fi
 
-    log_substep "Reverting: recommendationPercentage 120 -> 110"
-    _json=$(kube_retry $KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" -o json | \
-        jq '.data.prometheusRuleConfig |= (. as $v | try ($v | fromjson | .recommendationPercentage = 110 | tojson) catch ($v | gsub("recommendationPercentage: 120"; "recommendationPercentage: 110")))')
-    kube_apply_json "$_json"
+    log_substep "Restoring the captured rs-namespace-config"
+    restore_rs_rule_config rs-namespace-config "$E2E_CAPTURED_NS_RULE_CONFIG" || ((errors++)) || true
 
     if workload_pod_rs_supported; then
         log_substep "Propagating workload and pod ConfigMaps"
@@ -3192,12 +3981,22 @@ phase_10() {
             resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
         wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap" \
             resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
-        local pair cm rule
+        local pair cm rule original
         for pair in "${RS_WORKLOAD_CONFIGMAP}:${RS_WORKLOAD_PROMETHEUSRULE}" "${RS_POD_CONFIGMAP}:${RS_POD_PROMETHEUSRULE}"; do
             cm="${pair%%:*}"
             rule="${pair##*:}"
-            log_substep "Modifying $cm: recommendationPercentage 110 -> 130"
-            set_rs_recommendation_percentage "$cm" 110 130
+            original=$(rs_rule_config_from_cluster "$cm" "$OBS_NAMESPACE") || {
+                log_error "  Could not read $cm"
+                ((errors++)) || true
+                continue
+            }
+            log_substep "Modifying $cm: recommendationPercentage -> 130"
+            patch_rs_rule_config "$cm" recommendationPercentage 130 || {
+                log_error "  Could not update $cm"
+                ((errors++)) || true
+                restore_rs_rule_config "$cm" "$original" || true
+                continue
+            }
             wait_until 120 5 "$rule update" mw_rule_expr_has "$rule" "130/100" || true
             if mw_rule_expr_has "$rule" "130/100"; then
                 log_success "  $rule expr contains (130/100)"
@@ -3205,8 +4004,8 @@ phase_10() {
                 log_error "  $rule does not contain (130/100)"
                 ((errors++)) || true
             fi
-            log_substep "Reverting $cm: recommendationPercentage 130 -> 110"
-            set_rs_recommendation_percentage "$cm" 130 110
+            log_substep "Restoring the captured $cm"
+            restore_rs_rule_config "$cm" "$original" || ((errors++)) || true
         done
     fi
 
@@ -3214,6 +4013,915 @@ phase_10() {
 
     if [[ $errors -gt 0 ]]; then
         PHASE_FAIL_REASON="ConfigMap change not propagated to ManifestWork"
+        return 1
+    fi
+    return 0
+}
+
+# =============================================================================
+# Phases 10b-10d: Configurable evaluation intervals (MCOA)
+# =============================================================================
+
+# Print a spoke Prometheus's /api/v1/rules response, read through the
+# prometheus-k8s route with the context's bearer token. A kubeconfig without a
+# token (for example a client certificate) sends no Authorization header, and
+# the route's auth proxy refuses the request.
+# Args: kube context.
+# Stdout: the response body.
+# Returns: 0 the request completed (any HTTP status); 1 no route, or curl failed.
+spoke_prometheus_rules_response() {
+    local context="$1" route_host token
+    local -a curl_args=(-ks --connect-timeout 5 --max-time 10)
+    route_host=$($KUBE_CLI --context="$context" get route prometheus-k8s -n openshift-monitoring \
+        -o jsonpath='{.spec.host}' --request-timeout=10s 2>/dev/null || echo "")
+    [[ -n "$route_host" ]] || return 1
+    token=$($KUBE_CLI --context="$context" whoami -t 2>/dev/null || echo "")
+    [[ -n "$token" ]] && curl_args+=(-H "Authorization: Bearer $token")
+    curl "${curl_args[@]}" "https://${route_host}/api/v1/rules" 2>/dev/null
+}
+
+# Succeed when a spoke's live Prometheus runs one rule group at the expected
+# interval: the PrometheusRule CR declares it, and /api/v1/rules reports the
+# group at that interval (in seconds) with rules and no lastError. This checks
+# the loaded configuration; a new long-interval group may not have evaluated yet.
+# Args: kube context, PrometheusRule name, group name, interval (e.g. 1800s).
+# Returns: 0 loaded and healthy; 1 otherwise, including read failures.
+spoke_prometheus_group_interval_ok() {
+    local context="$1" rule_name="$2" group_name="$3" expected_interval="$4" response expected_ms
+    expected_ms=$(rs_duration_ms "$expected_interval") || return 1
+    response=$($KUBE_CLI --context="$context" get prometheusrule -n openshift-monitoring \
+        "$rule_name" -o json --request-timeout=10s 2>/dev/null || echo "")
+    [[ -n "$response" ]] || return 1
+    echo "$response" | jq -e --arg group "$group_name" --arg interval "$expected_interval" '
+        [ .spec.groups[]? | select(.name == $group) | .interval ] | index($interval) != null
+    ' >/dev/null 2>&1 || return 1
+
+    spoke_prometheus_rules_response "$context" | \
+        jq -e --arg group "$group_name" --argjson expected_ms "$expected_ms" '
+            [ .data.groups[]? | select(.name == $group) ] as $groups |
+            .status == "success" and ($groups | length) > 0 and
+            all($groups[];
+                (.interval | type) == "number" and
+                (.interval * 1000 == $expected_ms) and
+                ((.rules // []) | length) > 0 and
+                all(.rules[]; (.lastError // "") == ""))
+        ' >/dev/null 2>&1
+}
+
+# Check rule groups on a spoke's live Prometheus with
+# spoke_prometheus_group_interval_ok, polling each group up to
+# TIMEOUT_RS_INTERVAL_PROPAGATION. The check is skipped, with a message, when
+# the context is unreachable or its rules API cannot be read (no
+# prometheus-k8s route, bearer token or permission): polling would then only
+# wait out the timeout for each group and fail.
+# Args: kube context, PrometheusRule name, interval, group name(s).
+# Returns: the number of groups that failed (0 when all passed or skipped).
+check_spoke_interval_groups() {
+    local context="$1" rule_name="$2" interval="$3" errors=0 group
+    shift 3
+    if ! $KUBE_CLI --context="$context" cluster-info --request-timeout=10s >/dev/null 2>&1; then
+        log_info "  $context is unreachable; skipping direct spoke runtime check"
+        return 0
+    fi
+    if ! spoke_prometheus_rules_response "$context" | jq -e '.status == "success"' >/dev/null 2>&1; then
+        log_warn "  $context: cannot read Prometheus /api/v1/rules (no prometheus-k8s route, bearer token or permission); skipping direct spoke runtime check"
+        return 0
+    fi
+    for group in "$@"; do
+        if wait_until "${TIMEOUT_RS_INTERVAL_PROPAGATION:-180}" 5 \
+            "$context: $rule_name/$group interval=$interval" \
+            spoke_prometheus_group_interval_ok "$context" "$rule_name" "$group" "$interval"; then
+            log_success "  $context: $rule_name/$group interval=$interval, no Prometheus lastError"
+        else
+            log_error "  $context: $rule_name/$group was not admitted/running at interval=$interval"
+            ((errors++)) || true
+        fi
+    done
+    return "$errors"
+}
+
+# Check every right-sizing rule group on every expected target for one pair of
+# intervals: rolling groups render the rolling interval and its [<rolling>:]
+# subquery window, daily groups render the daily interval and [1d], and the
+# virtualization CPU records keep their pinned [5m:] rate window. All checks
+# read one snapshot.
+# Args: rolling interval, daily interval.
+# Returns: the number of failed checks (0 when all passed).
+check_rs_interval_rule_groups() {
+    local rolling="$1" daily="$2" errors=0 group cpu_record forbidden_window="" snapshot
+    # [5m:] is the namespace rolling window from before this feature, so it is
+    # forbidden unless the rolling interval is itself 5m (the inclusive minimum).
+    [[ "$rolling" != "5m" ]] && forbidden_window="[5m:]"
+
+    log_substep "Checking namespace rule groups and PromQL windows (rolling=$rolling, daily=$daily)"
+    if ! snapshot=$(mcoa_rs_snapshot_retry); then
+        log_error "  could not read the MCOA ManifestWorks (3 attempts)"
+        return 1
+    fi
+    for group in acm-right-sizing-namespace-5m.rule acm-right-sizing-cluster-5m.rule; do
+        mcoa_rule_group_assert "$snapshot" acm-rs-namespace-prometheus-rules "$group" "$rolling" \
+            "[$rolling:]" "$forbidden_window" false ":5m" || ((errors++)) || true
+    done
+    for group in acm-right-sizing-namespace-1d.rules acm-right-sizing-cluster-1d.rule; do
+        mcoa_rule_group_assert "$snapshot" acm-rs-namespace-prometheus-rules "$group" "$daily" \
+            "[1d]" "" || ((errors++)) || true
+    done
+
+    log_substep "Checking virtualization rule groups and the pinned CPU rate window"
+    for group in acm-vm-right-sizing-namespace-5m.rule acm-vm-right-sizing-cluster-5m.rule; do
+        cpu_record="acm_rs_vm:namespace:cpu_usage:5m"
+        [[ "$group" == *-cluster-* ]] && cpu_record="acm_rs_vm:cluster:cpu_usage:5m"
+        mcoa_rule_group_assert "$snapshot" acm-rs-virt-prometheus-rules "$group" "$rolling" \
+            "[$rolling:]" "" true || ((errors++)) || true
+        if mcoa_rule_group_any_expr_ok "$snapshot" acm-rs-virt-prometheus-rules "$group" "[5m:]" "$cpu_record"; then
+            log_success "  $group keeps the pinned CPU rate window [5m:] on every target"
+        else
+            log_error "  $group lost the pinned CPU rate window [5m:] on a target"
+            ((errors++)) || true
+        fi
+    done
+    for group in acm-vm-right-sizing-namespace-1d.rules acm-vm-right-sizing-cluster-1d.rule; do
+        mcoa_rule_group_assert "$snapshot" acm-rs-virt-prometheus-rules "$group" "$daily" \
+            "[1d]" "" || ((errors++)) || true
+    done
+    return "$errors"
+}
+
+# Resolve expected OpenShift addon clusters from a placement object and cluster/
+# addon Lists. Uses rule_targets from MCOA_RS_TARGETS_JQ, the same selector as
+# phases 10b-10d (case-insensitive fields, invalid NotIn matches nothing, an
+# unknown claim operator does not reject the cluster, an unparseable placement
+# is the default placement). Targets come from placement, never from already-present
+# PrometheusRules. The separate capture below stays because 10p patches only
+# prometheusRuleConfig and tests the captured UID; capture_rs_rule_configs also
+# rewrites placementConfiguration.
+# Args: placement JSON, ManagedCluster List, ManagedClusterAddOn List.
+# Stdout: one cluster name per line.
+# Returns: 0 printed (possibly no names); 1 jq failed.
+e2e_profile_targets() {
+    local placement="$1" clusters="$2" addons="$3"
+    jq -nr --argjson placement "$placement" --argjson clusters "$clusters" \
+        --argjson addons "$addons" --arg addon "$MCOA_NAME" --arg rule "profile" \
+        "$MCOA_RS_TARGETS_JQ"'
+        [$addons.items[]? | select(.metadata.name == $addon and .metadata.deletionTimestamp == null) |
+            .metadata.namespace] as $enabled |
+        {
+          clusters: [$clusters.items[]? | select(.metadata.deletionTimestamp == null) |
+            .metadata.name as $name |
+            {name: $name,
+             labels: (.metadata.labels // {}),
+             annotations: (.metadata.annotations // {}),
+             claims: (.status.clusterClaims // []),
+             works: (if ($enabled | index($name)) then 1 else 0 end)}],
+          placements: {($rule): $placement}
+        } | rule_targets($rule) | .[].name
+    '
+}
+
+# Patch only prometheusRuleConfig, testing the captured UID to avoid overwriting
+# a replacement ConfigMap.
+# Args: captured ConfigMap JSON, replacement blob.
+# Stdout: none.
+# Returns: the API status. No failed submission is interpreted as validation.
+# Cluster changes: one JSON patch of that ConfigMap's prometheusRuleConfig.
+e2e_profile_patch() {
+    local object="$1" blob="$2" cm patch
+    cm=$(jq -er '.metadata.name' <<< "$object") || return 1
+    patch=$(jq -ce --arg blob "$blob" '
+        select(.metadata.uid | type == "string" and length > 0) |
+        [{op:"test",path:"/metadata/uid",value:.metadata.uid},
+         {op:"replace",path:"/data/prometheusRuleConfig",value:$blob}]
+    ' <<< "$object") || return 1
+    kube_retry $KUBE_CLI --context="$HUB_CONTEXT" patch configmap "$cm" -n "$OBS_NAMESPACE" \
+        --type=json -p "$patch" --request-timeout=15s >/dev/null
+}
+
+# Restore pending original blobs after a phase or EXIT. Tries every pending
+# ConfigMap even if one patch fails; clears a pending flag only after success.
+# Globals: reads and clears E2E_PROFILE_*_PENDING and E2E_PROFILE_*_SNAPSHOT.
+# Stdout: none.
+# Returns: 0 every pending ConfigMap was restored; 1 at least one patch failed.
+# Cluster changes: JSON-patches prometheusRuleConfig on each pending ConfigMap.
+e2e_profile_restore() {
+    local errors=0 kind pending object blob
+    while IFS='|' read -r kind pending; do
+        [[ "$pending" == true ]] || continue
+        case "$kind" in
+            NS) object="$E2E_PROFILE_NS_SNAPSHOT" ;;
+            VIRT) object="$E2E_PROFILE_VIRT_SNAPSHOT" ;;
+            WORKLOAD) object="${E2E_PROFILE_WORKLOAD_SNAPSHOT:-}" ;;
+            POD) object="${E2E_PROFILE_POD_SNAPSHOT:-}" ;;
+            *) log_error "Could not restore the captured $kind profile configuration"; errors=$((errors + 1)); continue ;;
+        esac
+        if blob=$(jq -er '.data.prometheusRuleConfig' <<< "$object") && e2e_profile_patch "$object" "$blob"; then
+            case "$kind" in
+                NS) E2E_PROFILE_NS_PENDING=false ;;
+                VIRT) E2E_PROFILE_VIRT_PENDING=false ;;
+                WORKLOAD) E2E_PROFILE_WORKLOAD_PENDING=false ;;
+                POD) E2E_PROFILE_POD_PENDING=false ;;
+            esac
+        else
+            log_error "Could not restore the captured $kind profile configuration"
+            errors=$((errors + 1))
+        fi
+    done <<EOF
+NS|${E2E_PROFILE_NS_PENDING:-false}
+VIRT|${E2E_PROFILE_VIRT_PENDING:-false}
+WORKLOAD|${E2E_PROFILE_WORKLOAD_PENDING:-false}
+POD|${E2E_PROFILE_POD_PENDING:-false}
+EOF
+    [[ "$errors" -eq 0 ]]
+}
+
+# Select rolling groups for a rule on the expected targets, sorted for exact
+# preservation checks.
+# Args: work List, rule name, newline-separated targets.
+# Stdout: a compact JSON array.
+# Returns: 0 printed; 1 jq failed.
+e2e_profile_rolling_snapshot() {
+    jq -cS --arg rule "$2" --arg targets "$3" '
+        ($targets | split("\n")) as $targets |
+        [.items[] | select(.metadata.namespace as $cluster | $targets | index($cluster)) |
+         .metadata.namespace as $cluster | .spec.workload.manifests[]? |
+         select(.kind == "PrometheusRule" and .metadata.name == $rule) |
+         .spec.groups[]? | select(.name | test("-5m\\.rules?$")) |
+         {cluster:$cluster,group:.}] | sort_by(.cluster,.group.name)
+    ' <<< "$1"
+}
+
+# Record why the latest profile poll failed. wait_until drops the predicate's
+# stderr, so the reason has to live in a global the caller can read.
+# Args: reason.
+# Globals: sets E2E_PROFILE_MISMATCH.
+# Returns: 1.
+profile_mismatch() {
+    E2E_PROFILE_MISMATCH="$1"
+    return 1
+}
+
+# Drop null struct fields MCOA writes back, and treat recommendationPercentage
+# 0 or absent as 110, before comparing two rule-config objects.
+# Args: none. The jq program is the function body used by e2e_profile_state_matches.
+PROFILE_CONFIG_NORM_JQ='
+def drop_nulls:
+    if type == "object" then with_entries(select(.value != null) | .value |= drop_nulls)
+    elif type == "array" then map(drop_nulls)
+    else . end;
+def norm:
+    drop_nulls |
+    .recommendationPercentage = (if (.recommendationPercentage // 0) == 0 then 110 else .recommendationPercentage end);
+'
+
+# Poll configuration and every expected target.
+# Args: original ConfigMap JSON, expected rule-config JSON, targets, original
+#   rolling snapshot (empty to skip).
+# Globals: sets E2E_PROFILE_MISMATCH on failure and clears it on success.
+# Stdout: none.
+# Returns: 0 only on match; 1 otherwise.
+# Checks profile write-back, unrelated config/placement preservation, exact
+# profile sets/expressions, and unchanged rolling rules. Null-valued keys are
+# ignored so MCOA's FormatYAML write-back matches a ConfigMap that omitted them.
+e2e_profile_state_matches() {
+    local original="$1" expected="$2" targets="$3" rolling="${4:-}" cm rule actual actual_config
+    local summary expected_summary works cluster selected cpu memory percent current_rolling
+    E2E_PROFILE_MISMATCH=""
+    cm=$(jq -er '.metadata.name' <<< "$original") || profile_mismatch "profile ConfigMap JSON has no name" || return 1
+    rule=$(rs_profile_rule_name "$cm") || profile_mismatch "$cm is not a profile ConfigMap" || return 1
+    actual=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
+        -o json --request-timeout=10s) || profile_mismatch "$cm: ConfigMap read failed" || return 1
+    jq -e --argjson original "$original" '
+        .metadata.uid == $original.metadata.uid and
+        (.data | del(.prometheusRuleConfig)) == ($original.data | del(.prometheusRuleConfig))
+    ' <<< "$actual" >/dev/null || profile_mismatch "$cm: UID changed or unrelated ConfigMap data differs" || return 1
+    actual_config=$(rs_profile_object_json "$(jq -r '.data.prometheusRuleConfig // empty' <<< "$actual")") || \
+        profile_mismatch "$cm: prometheusRuleConfig is unreadable" || return 1
+    jq -e --argjson expected "$expected" "$PROFILE_CONFIG_NORM_JQ"'
+        (norm | del(.cpuAggregator,.memoryAggregator)) == ($expected | norm | del(.cpuAggregator,.memoryAggregator))
+    ' <<< "$actual_config" >/dev/null || profile_mismatch "$cm: non-aggregator configuration differs" || return 1
+    summary=$(rs_profile_config_summary "$actual_config") || profile_mismatch "$cm: profile lists are unreadable" || return 1
+    expected_summary=$(rs_profile_config_summary "$expected") || profile_mismatch "$cm: expected profile lists are unreadable" || return 1
+    jq -e --argjson expected "$expected_summary" '
+        .cpu.valid and .memory.valid and
+        (.cpu.effective | sort) == ($expected.cpu.effective | sort) and
+        (.memory.effective | sort) == ($expected.memory.effective | sort)
+    ' <<< "$summary" >/dev/null || profile_mismatch "$cm: CPU or memory profile write-back differs" || return 1
+    cpu=$(jq -c '.cpu.effective' <<< "$expected_summary")
+    memory=$(jq -c '.memory.effective' <<< "$expected_summary")
+    percent=$(jq -er '(.recommendationPercentage // 110) | if . == 0 then 110 else . end | select(type == "number")' <<< "$expected") || \
+        profile_mismatch "$cm: recommendationPercentage is not a number" || return 1
+    works=$(rs_profile_manifestworks_json) || profile_mismatch "$cm: ManifestWork read failed" || return 1
+    [[ -n "$targets" ]] || profile_mismatch "$cm: no expected targets" || return 1
+    while IFS= read -r cluster; do
+        selected=$(jq -c --arg cluster "$cluster" '.items |= map(select(.metadata.namespace == $cluster))' <<< "$works") || \
+            profile_mismatch "$cluster: could not select ManifestWorks" || return 1
+        rs_profile_rules_match "$selected" "$rule" "$cpu" "$memory" "$percent" || \
+            profile_mismatch "$cluster: rendered daily profiles differ" || return 1
+    done <<< "$targets"
+    if [[ -n "$rolling" ]]; then
+        current_rolling=$(e2e_profile_rolling_snapshot "$works" "$rule" "$targets") || \
+            profile_mismatch "$cm: could not read rolling groups" || return 1
+        [[ "$current_rolling" == "$rolling" ]] || profile_mismatch "$cm: rolling groups changed" || return 1
+    fi
+    E2E_PROFILE_MISMATCH=""
+    return 0
+}
+
+# Submit one profile case and wait for its complete observable result.
+# Args: original object, submitted config, expected config, targets, rolling
+#   snapshot, description.
+# Globals: sets PHASE_FAIL_REASON. Reads E2E_PROFILE_MISMATCH after a timeout.
+# Stdout: the substep line.
+# Returns: 0 the case converged; 1 the patch or the wait failed.
+# Cluster changes: one prometheusRuleConfig patch of the captured ConfigMap.
+e2e_profile_case() {
+    local original="$1" submitted="$2" expected="$3" targets="$4" rolling="$5" description="$6"
+    log_substep "$description"
+    if ! e2e_profile_patch "$original" "$submitted"; then
+        PHASE_FAIL_REASON="Could not submit profile case: $description"
+        return 1
+    fi
+    if ! wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$description" \
+        e2e_profile_state_matches "$original" "$expected" "$targets" "$rolling"; then
+        PHASE_FAIL_REASON="Profile state did not converge: $description${E2E_PROFILE_MISMATCH:+; $E2E_PROFILE_MISMATCH}"
+        return 1
+    fi
+}
+
+# Exercise one enabled ConfigMap after read-only preflight. Captures cleanup
+# state before mutation; tests independent lists, rejection, removal, aliases,
+# and defaults while preserving placement, headroom, filters and rolling rules.
+# Args: ConfigMap JSON, ManagedCluster List, ManagedClusterAddOn List.
+# Globals: sets E2E_PROFILE_*_SNAPSHOT, E2E_PROFILE_*_PENDING and PHASE_FAIL_REASON.
+# Stdout: one substep per case.
+# Returns: 0 the ConfigMap passed; 1 a precondition or case failed.
+# Cluster changes: the profile cases, then restoration of prometheusRuleConfig.
+e2e_profile_configmap() {
+    local object="$1" clusters="$2" addons="$3" cm blob original placement targets rule works rolling custom bad changed
+    cm=$(jq -er '.metadata.name' <<< "$object") || return 1
+    blob=$(jq -r '.data.prometheusRuleConfig // empty' <<< "$object")
+    original=$(rs_profile_object_json "$blob") || {
+        PHASE_FAIL_REASON="$cm prometheusRuleConfig is unreadable"
+        return 1
+    }
+    # An unreadable placement is the default placement, matching MCOA.
+    local placement_raw
+    placement_raw=$(jq -r '.data.placementConfiguration // empty' <<< "$object")
+    if [[ -z "$placement_raw" ]]; then
+        placement='{}'
+    elif ! placement=$(rs_profile_object_json "$placement_raw"); then
+        log_info "$cm placementConfiguration is unreadable; using the default placement"
+        placement='{}'
+    fi
+    targets=$(e2e_profile_targets "$placement" "$clusters" "$addons") || {
+        PHASE_FAIL_REASON="$cm placement could not be evaluated"
+        return 1
+    }
+    [[ -n "$targets" ]] || { PHASE_FAIL_REASON="$cm selects no OpenShift addon targets"; return 1; }
+    rule=$(rs_profile_rule_name "$cm") || return 1
+    if ! wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$cm initial profile rendering" \
+        e2e_profile_state_matches "$object" "$original" "$targets"; then
+        PHASE_FAIL_REASON="$cm baseline profiles are missing or inconsistent; a percentile-capable MCOA is required${E2E_PROFILE_MISMATCH:+; $E2E_PROFILE_MISMATCH}"
+        return 1
+    fi
+    works=$(rs_profile_manifestworks_json) || {
+        PHASE_FAIL_REASON="$cm ManifestWork read failed"
+        return 1
+    }
+    rolling=$(e2e_profile_rolling_snapshot "$works" "$rule" "$targets") || {
+        PHASE_FAIL_REASON="$cm could not read rolling groups"
+        return 1
+    }
+    [[ "$rolling" != '[]' ]] || { PHASE_FAIL_REASON="$cm has no rolling groups to preserve"; return 1; }
+    case "$cm" in
+        rs-namespace-config) E2E_PROFILE_NS_SNAPSHOT="$object"; E2E_PROFILE_NS_PENDING=true ;;
+        rs-virt-config) E2E_PROFILE_VIRT_SNAPSHOT="$object"; E2E_PROFILE_VIRT_PENDING=true ;;
+        rs-workload-config) E2E_PROFILE_WORKLOAD_SNAPSHOT="$object"; E2E_PROFILE_WORKLOAD_PENDING=true ;;
+        rs-pod-config) E2E_PROFILE_POD_SNAPSHOT="$object"; E2E_PROFILE_POD_PENDING=true ;;
+        *) PHASE_FAIL_REASON="$cm is not a supported profile ConfigMap"; return 1 ;;
+    esac
+    custom=$(jq -c --argjson cpu "$RS_PROFILE_CPU_TEST" --argjson memory "$RS_PROFILE_MEMORY_TEST" \
+        '.cpuAggregator=$cpu | .memoryAggregator=$memory' <<< "$original") || return 1
+    e2e_profile_case "$object" "$custom" "$custom" "$targets" "$rolling" "$cm independent CPU/memory profiles" || return 1
+    bad=$(jq -c '.cpuAggregator += ["M80"]' <<< "$custom") || return 1
+    e2e_profile_case "$object" "$bad" "$custom" "$targets" "$rolling" "$cm rejects the whole invalid CPU list" || return 1
+    bad=$(jq -c '.memoryAggregator=["P100"]' <<< "$custom") || return 1
+    e2e_profile_case "$object" "$bad" "$custom" "$targets" "$rolling" "$cm rejects out-of-range memory profiles" || return 1
+    changed=$(jq -c '.cpuAggregator=["P1"] | .memoryAggregator=["P99"]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm removes obsolete profiles and accepts P1/P99" || return 1
+    changed=$(jq -c '.cpuAggregator=["p90","P90","P01"] | .memoryAggregator=["p99"," P95 "]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm canonicalizes and deduplicates rendered profiles" || return 1
+    changed=$(jq -c 'del(.cpuAggregator) | .memoryAggregator=[]' <<< "$original") || return 1
+    e2e_profile_case "$object" "$changed" "$changed" "$targets" "$rolling" "$cm missing/empty lists render defaults" || return 1
+    e2e_profile_restore || { PHASE_FAIL_REASON="$cm original configuration could not be restored"; return 1; }
+    wait_until "$TIMEOUT_RS_PROFILE_PROPAGATION" 5 "$cm original profile restoration" \
+        e2e_profile_state_matches "$object" "$original" "$targets" "$rolling" || {
+        PHASE_FAIL_REASON="$cm original profiles did not converge after restoration${E2E_PROFILE_MISMATCH:+; $E2E_PROFILE_MISMATCH}"
+        return 1
+    }
+}
+
+# Opt-in profile phase. Returns 2 when unselected/inapplicable, 1 on failures,
+# and 0 after all enabled ConfigMaps pass and their originals are restored.
+# Requires an already configured MCOA deployment; does not toggle features/modes.
+phase_10p() {
+    if [[ "$PERCENTILE_PROFILES" != true && ",$SELECTED_PHASES," != *",10p,"* ]]; then
+        PHASE_SKIP_REASON="Opt in with --percentile-profiles or --phases 10p"
+        return 2
+    fi
+    if [[ "$DATA_PLANE" == true ]]; then
+        PHASE_SKIP_REASON="Run profile mutations separately from data-plane checks"
+        return 2
+    fi
+    local mco clusters addons objects='[]' object cm summary test_config count=0
+    test_config=$(jq -cn --argjson cpu "$RS_PROFILE_CPU_TEST" --argjson memory "$RS_PROFILE_MEMORY_TEST" \
+        '{cpuAggregator:$cpu,memoryAggregator:$memory}') || { PHASE_FAIL_REASON="Profile test lists must be JSON arrays"; return 1; }
+    summary=$(rs_profile_config_summary "$test_config") || return 1
+    if ! jq -e '.cpu.valid and .memory.valid and .cpu.source == "custom" and .memory.source == "custom"' <<< "$summary" >/dev/null; then
+        PHASE_FAIL_REASON="Profile test lists must be nonempty lists of Max OverAll or P1 through P99"
+        return 1
+    fi
+    [[ "$TIMEOUT_RS_PROFILE_PROPAGATION" =~ ^[1-9][0-9]*$ ]] || { PHASE_FAIL_REASON="Profile timeout must be a positive number of seconds"; return 1; }
+    if [[ "$(get_current_mode)" != mcoa ]]; then
+        PHASE_SKIP_REASON="Percentile profiles require active MCOA mode"
+        return 2
+    fi
+    if release_is_216 || release_is_217; then
+        PHASE_SKIP_REASON="Percentile profiles need ACM 5.0+ MCOA; pass --release 5.0 to test newer images"
+        return 2
+    fi
+    mco=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get mco "$MCO_NAME" -o json --request-timeout=10s) || {
+        PHASE_FAIL_REASON="Could not read the MCO CR"
+        return 1
+    }
+    clusters=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get managedcluster -o json --request-timeout=10s) || {
+        PHASE_FAIL_REASON="Could not list ManagedClusters"
+        return 1
+    }
+    addons=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get managedclusteraddon -A -o json --request-timeout=10s) || {
+        PHASE_FAIL_REASON="Could not list ManagedClusterAddOns"
+        return 1
+    }
+    while IFS= read -r cm; do
+        case "$(rs_profile_feature_state "$mco" "$cm")" in
+            absent)
+                log_info "$cm is not part of ACM $RS_RELEASE; skipping its profile cases"
+                continue ;;
+            disabled)
+                log_info "$cm feature is disabled; skipping its profile cases"
+                continue ;;
+        esac
+        object=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" -o json --request-timeout=10s) || {
+            PHASE_FAIL_REASON="$cm is enabled but the ConfigMap could not be read"
+            return 1
+        }
+        summary=$(rs_profile_config_summary "$(jq -r '.data.prometheusRuleConfig // empty' <<< "$object")") || {
+            PHASE_FAIL_REASON="Cannot parse $cm before profile mutations"
+            return 1
+        }
+        jq -e '.cpu.valid and .memory.valid' <<< "$summary" >/dev/null || {
+            PHASE_FAIL_REASON="$cm already contains invalid profiles; resolve them before testing"
+            return 1
+        }
+        objects=$(jq -c --argjson object "$object" '. + [$object]' <<< "$objects") || return 1
+        count=$((count + 1))
+    done < <(rs_profile_configmap_names)
+    [[ "$count" -gt 0 ]] || { PHASE_SKIP_REASON="No right-sizing feature is enabled"; return 2; }
+    while IFS= read -r object; do
+        if ! e2e_profile_configmap "$object" "$clusters" "$addons"; then
+            PHASE_FAIL_REASON="${PHASE_FAIL_REASON:-Profile precondition or API operation failed}"
+            e2e_profile_restore || log_warn "EXIT will retry pending profile restoration"
+            return 1
+        fi
+    done < <(jq -c '.[]' <<< "$objects")
+    PHASE_PASS_NOTE="$count ConfigMap(s): profiles, write-back, expressions, defaults and restoration"
+    return 0
+}
+
+# Phase 10b: evaluation intervals propagate from both RS ConfigMaps to every
+# expected target's rendered rule groups and to the spokes' live Prometheus.
+# Checks every rule group at RS_EVAL_INTERVAL_TEST/RS_EVAL_INTERVAL_1D_TEST and
+# at the inclusive minima, then the inclusive maxima render, then seconds-unit
+# values (1800s/3600s) render and run on reachable spokes. Restores the
+# captured ConfigMaps at the end.
+# Cluster changes: rs_eval_interval_gate's, plus prometheusRuleConfig edits to
+#   both RS ConfigMaps.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (from the gate).
+phase_10b() {
+    rs_eval_interval_gate || return $?
+    local errors=0 original_ns original_virt ns_5m ns_1d virt_5m virt_1d
+    if ! rs_eval_interval_check "$RS_EVAL_INTERVAL_TEST" "$RS_EVAL_INTERVAL_MIN" "$RS_EVAL_INTERVAL_MAX" || \
+       ! rs_eval_interval_check "$RS_EVAL_INTERVAL_1D_TEST" "$RS_EVAL_INTERVAL_1D_MIN" "$RS_EVAL_INTERVAL_1D_MAX"; then
+        PHASE_FAIL_REASON="RS_EVAL_INTERVAL_TEST/RS_EVAL_INTERVAL_1D_TEST is outside the supported interval range"
+        return 1
+    fi
+    capture_rs_rule_configs
+    original_ns="$E2E_CAPTURED_NS_RULE_CONFIG"
+    original_virt="$E2E_CAPTURED_VIRT_RULE_CONFIG"
+    [[ -n "$original_ns" && -n "$original_virt" ]] || {
+        PHASE_FAIL_REASON="Both RS ConfigMaps are required for interval propagation"
+        return 1
+    }
+
+    ns_5m=$(rs_rule_config_get "$original_ns" evaluationInterval 2>/dev/null || true)
+    ns_1d=$(rs_rule_config_get "$original_ns" evaluationInterval1d 2>/dev/null || true)
+    virt_5m=$(rs_rule_config_get "$original_virt" evaluationInterval 2>/dev/null || true)
+    virt_1d=$(rs_rule_config_get "$original_virt" evaluationInterval1d 2>/dev/null || true)
+    ns_5m="${ns_5m:-$RS_EVAL_INTERVAL_DEFAULT}"; ns_1d="${ns_1d:-$RS_EVAL_INTERVAL_1D_DEFAULT}"
+    virt_5m="${virt_5m:-$RS_EVAL_INTERVAL_DEFAULT}"; virt_1d="${virt_1d:-$RS_EVAL_INTERVAL_1D_DEFAULT}"
+
+    log_substep "Writing rolling=$RS_EVAL_INTERVAL_TEST and daily=$RS_EVAL_INTERVAL_1D_TEST to both MCOA ConfigMaps"
+    if ! patch_rs_intervals rs-namespace-config "$RS_EVAL_INTERVAL_TEST" "$RS_EVAL_INTERVAL_1D_TEST" || \
+       ! patch_rs_intervals rs-virt-config "$RS_EVAL_INTERVAL_TEST" "$RS_EVAL_INTERVAL_1D_TEST"; then
+        rs_interval_phase_abort "Could not write both evaluation interval ConfigMaps"
+        return 1
+    fi
+
+    wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "MCOA interval propagation" \
+        mcoa_manifestwork_rules_have_intervals "$RS_EVAL_INTERVAL_TEST" "$RS_EVAL_INTERVAL_1D_TEST" \
+        acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules || {
+        rs_interval_phase_abort "Evaluation interval values did not propagate to every expected ManifestWork target"
+        return 1
+    }
+
+    check_rs_interval_rule_groups "$RS_EVAL_INTERVAL_TEST" "$RS_EVAL_INTERVAL_1D_TEST" || ((errors += $?)) || true
+
+    # With the default test values each step below changes both intervals, so
+    # a rejected value leaves the previous ones rendered and fails the wait.
+    log_substep "Checking the inclusive minima $RS_EVAL_INTERVAL_MIN/$RS_EVAL_INTERVAL_1D_MIN"
+    if ! patch_rs_intervals rs-namespace-config "$RS_EVAL_INTERVAL_MIN" "$RS_EVAL_INTERVAL_1D_MIN" || \
+       ! patch_rs_intervals rs-virt-config "$RS_EVAL_INTERVAL_MIN" "$RS_EVAL_INTERVAL_1D_MIN"; then
+        rs_interval_phase_abort "Could not write the minimum evaluation intervals"
+        return 1
+    fi
+    if wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "minimum interval propagation" \
+        mcoa_manifestwork_rules_have_intervals "$RS_EVAL_INTERVAL_MIN" "$RS_EVAL_INTERVAL_1D_MIN" \
+        acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules; then
+        check_rs_interval_rule_groups "$RS_EVAL_INTERVAL_MIN" "$RS_EVAL_INTERVAL_1D_MIN" || ((errors += $?)) || true
+    else
+        log_error "  minimum intervals $RS_EVAL_INTERVAL_MIN/$RS_EVAL_INTERVAL_1D_MIN did not render on every target"
+        ((errors++)) || true
+    fi
+
+    log_substep "Checking the inclusive maxima and seconds-unit values"
+    if ! patch_rs_intervals rs-namespace-config "$RS_EVAL_INTERVAL_MAX" "$RS_EVAL_INTERVAL_1D_MAX" || \
+       ! patch_rs_intervals rs-virt-config "$RS_EVAL_INTERVAL_MAX" "$RS_EVAL_INTERVAL_1D_MAX"; then
+        rs_interval_phase_abort "Could not write the maximum evaluation intervals"
+        return 1
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "maximum interval propagation" \
+        mcoa_manifestwork_rules_have_intervals "$RS_EVAL_INTERVAL_MAX" "$RS_EVAL_INTERVAL_1D_MAX" \
+        acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules; then
+        log_error "  maximum intervals $RS_EVAL_INTERVAL_MAX/$RS_EVAL_INTERVAL_1D_MAX did not render on every target"
+        ((errors++)) || true
+    fi
+
+    if ! patch_rs_intervals rs-namespace-config 1800s 3600s || \
+       ! patch_rs_intervals rs-virt-config 1800s 3600s; then
+        rs_interval_phase_abort "Could not write the seconds-unit evaluation intervals"
+        return 1
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "seconds-unit interval propagation" \
+        mcoa_manifestwork_rules_have_intervals 1800s 3600s \
+        acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules; then
+        log_error "  seconds-unit intervals 1800s/3600s did not render on every target"
+        ((errors++)) || true
+    fi
+
+    log_substep "Checking live Prometheus admission and runtime on reachable spokes"
+    check_spoke_interval_groups "$NAMESPACE_SPOKE_CONTEXT" acm-rs-namespace-prometheus-rules 1800s \
+        acm-right-sizing-namespace-5m.rule acm-right-sizing-cluster-5m.rule || ((errors += $?)) || true
+    check_spoke_interval_groups "$NAMESPACE_SPOKE_CONTEXT" acm-rs-namespace-prometheus-rules 3600s \
+        acm-right-sizing-namespace-1d.rules acm-right-sizing-cluster-1d.rule || ((errors += $?)) || true
+    check_spoke_interval_groups "$VM_SPOKE_CONTEXT" acm-rs-virt-prometheus-rules 1800s \
+        acm-vm-right-sizing-namespace-5m.rule acm-vm-right-sizing-cluster-5m.rule || ((errors += $?)) || true
+    check_spoke_interval_groups "$VM_SPOKE_CONTEXT" acm-rs-virt-prometheus-rules 3600s \
+        acm-vm-right-sizing-namespace-1d.rules acm-vm-right-sizing-cluster-1d.rule || ((errors += $?)) || true
+
+    log_substep "Restoring captured ConfigMaps"
+    restore_rs_rule_config rs-namespace-config "$original_ns" || ((errors++)) || true
+    restore_rs_rule_config rs-virt-config "$original_virt" || ((errors++)) || true
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "restored interval propagation" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-namespace-prometheus-rules "$ns_5m" "$ns_1d"; then
+        log_error "  restored namespace intervals $ns_5m/$ns_1d did not render on every target"
+        ((errors++)) || true
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "restored virtualization interval propagation" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-virt-prometheus-rules "$virt_5m" "$virt_1d"; then
+        log_error "  restored virtualization intervals $virt_5m/$virt_1d did not render on every target"
+        ((errors++)) || true
+    fi
+
+    if (( errors > 0 )); then
+        PHASE_FAIL_REASON="$errors evaluation interval propagation assertion(s) failed"
+        return 1
+    fi
+    return 0
+}
+
+# Phase 10c: MCOA validates the intervals and writes valid values back.
+# Case 1 restarts MCOA with the interval keys absent (an empty last-valid
+# cache), submits out-of-range values and expects the defaults written back.
+# Case 2 expects a compound duration to revert to the warmed-up cached value,
+# written back as plain YAML. Case 3 expects an aggregator rejection to keep a
+# valid interval from the same patch. Case 4 expects a virtualization
+# rejection to leave rs-namespace-config alone. Restores the captured
+# ConfigMaps at the end.
+# Cluster changes: rs_eval_interval_gate's, plus edits to both RS ConfigMaps
+#   and an MCOA rollout restart.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (from the gate).
+phase_10c() {
+    rs_eval_interval_gate || return $?
+    local errors=0 original_ns original_virt original_placement_ns original_placement_virt
+    local original_cpu original_mem actual ns_before_virt after_blob cold_blob case_blob case_interval
+    local original_ns_interval original_ns_interval_1d original_virt_interval
+    local placement_now_ns placement_now_virt restore_5m restore_1d restore_virt_5m restore_virt_1d
+    capture_rs_rule_configs
+    original_ns="$E2E_CAPTURED_NS_RULE_CONFIG"; original_virt="$E2E_CAPTURED_VIRT_RULE_CONFIG"
+    [[ -n "$original_ns" && -n "$original_virt" ]] || { PHASE_FAIL_REASON="Both RS ConfigMaps are required"; return 1; }
+    original_placement_ns=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
+        '{.data.placementConfiguration}' 2>/dev/null || true)
+    original_placement_virt=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
+        '{.data.placementConfiguration}' 2>/dev/null || true)
+    original_cpu=$(rs_rule_config_get "$original_ns" cpuAggregator 2>/dev/null || true)
+    original_mem=$(rs_rule_config_get "$original_ns" memoryAggregator 2>/dev/null || true)
+    original_ns_interval=$(rs_rule_config_get "$original_ns" evaluationInterval 2>/dev/null || true)
+    original_ns_interval="${original_ns_interval:-$RS_EVAL_INTERVAL_DEFAULT}"
+    original_ns_interval_1d=$(rs_rule_config_get "$original_ns" evaluationInterval1d 2>/dev/null || true)
+    original_ns_interval_1d="${original_ns_interval_1d:-$RS_EVAL_INTERVAL_1D_DEFAULT}"
+    original_virt_interval=$(rs_rule_config_get "$original_virt" evaluationInterval 2>/dev/null || true)
+    original_virt_interval="${original_virt_interval:-$RS_EVAL_INTERVAL_DEFAULT}"
+
+    log_substep "Case 1: cold-cache defaults after MCOA restart"
+    # Absent interval keys mean the defaults and clear MCOA's cached last-valid
+    # values. Restarting with the keys absent leaves the new MCOA pod nothing
+    # to revert to but the defaults, whatever the old pod had cached.
+    if ! cold_blob=$(rs_rule_config_unset "$original_ns" evaluationInterval) || \
+       ! cold_blob=$(rs_rule_config_unset "$cold_blob" evaluationInterval1d) || \
+       ! patch_rs_rule_config_blob rs-namespace-config "$cold_blob"; then
+        rs_interval_phase_abort "Could not prepare absent interval keys for the cold-cache case"
+        return 1
+    fi
+    kube_retry $KUBE_CLI rollout restart deployment/"$MCOA_DEPLOY" -n "$OBS_NAMESPACE" || {
+        rs_interval_phase_abort "Could not restart MCOA for the cold-cache case"
+        return 1
+    }
+    $KUBE_CLI rollout status deployment/"$MCOA_DEPLOY" -n "$OBS_NAMESPACE" --timeout="${TIMEOUT_ROLLOUT}s" || {
+        rs_interval_phase_abort "MCOA rollout did not complete for the cold-cache case"
+        return 1
+    }
+    # Both invalid values in one patch: 3m is below the rolling minimum and 12h
+    # above the daily maximum.
+    if ! cold_blob=$(rs_rule_config_set "$cold_blob" evaluationInterval 3m) || \
+       ! cold_blob=$(rs_rule_config_set "$cold_blob" evaluationInterval1d 12h) || \
+       ! patch_rs_rule_config_blob rs-namespace-config "$cold_blob"; then
+        rs_interval_phase_abort "Could not submit the cold-cache validation case"
+        return 1
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "cold-cache rolling interval default" \
+        wait_rs_config_value rs-namespace-config evaluationInterval "$RS_EVAL_INTERVAL_DEFAULT"; then
+        log_error "  evaluationInterval=3m was not written back as the default $RS_EVAL_INTERVAL_DEFAULT"
+        ((errors++)) || true
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "cold-cache daily interval default" \
+        wait_rs_config_value rs-namespace-config evaluationInterval1d "$RS_EVAL_INTERVAL_1D_DEFAULT"; then
+        log_error "  evaluationInterval1d=12h was not written back as the default $RS_EVAL_INTERVAL_1D_DEFAULT"
+        ((errors++)) || true
+    fi
+    if mcoa_log_contains "Invalid evaluationInterval in ConfigMap"; then log_success "  rolling interval rejection logged"; else log_warn "  rolling rejection log not present (soft check)"; fi
+    if mcoa_log_contains "Invalid evaluationInterval1d in ConfigMap"; then log_success "  daily interval rejection logged"; else log_warn "  daily rejection log not present (soft check)"; fi
+    # Warm the last-valid cache with the original intervals: case 2 expects
+    # MCOA to revert to them.
+    patch_rs_intervals rs-namespace-config "$original_ns_interval" "$original_ns_interval_1d" || {
+        rs_interval_phase_abort "Could not write the original intervals back after the cold-cache case"
+        return 1
+    }
+    wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "hot-cache warm-up after restart" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-namespace-prometheus-rules \
+        "$original_ns_interval" "$original_ns_interval_1d" || {
+        rs_interval_phase_abort "MCOA did not render the original intervals after the restart (cache warm-up)"
+        return 1
+    }
+
+    log_substep "Case 2: compound duration is rejected and written back as YAML"
+    patch_rs_rule_config rs-namespace-config evaluationInterval 1h30m || {
+        rs_interval_phase_abort "Could not submit the compound-duration validation case"
+        return 1
+    }
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "compound interval rejection" \
+        wait_rs_config_value rs-namespace-config evaluationInterval "$original_ns_interval"; then
+        log_error "  evaluationInterval=1h30m was not written back as $original_ns_interval"
+        ((errors++)) || true
+    fi
+    after_blob=$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)
+    if ! grep '^evaluationInterval:[[:space:]]*[^"'"'"'[:space:]]' <<< "$after_blob" >/dev/null; then
+        log_error "  the written-back prometheusRuleConfig has no plain YAML evaluationInterval line"
+        ((errors++)) || true
+    fi
+
+    log_substep "Case 3: aggregator rejection does not revert a valid interval"
+    # One patch carries both, so MCOA must reject the aggregator and keep the
+    # interval in the same reconcile. The interval differs from the cached
+    # one, so a revert of the whole configuration would show.
+    case_interval=10m
+    [[ "$original_ns_interval" == "10m" ]] && case_interval=15m
+    if ! case_blob=$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE") || \
+       ! case_blob=$(rs_rule_config_set "$case_blob" cpuAggregator '[M80]') || \
+       ! case_blob=$(rs_rule_config_set "$case_blob" evaluationInterval "$case_interval") || \
+       ! patch_rs_rule_config_blob rs-namespace-config "$case_blob"; then
+        rs_interval_phase_abort "Could not submit the aggregator validation case"
+        return 1
+    fi
+    if [[ -n "$original_cpu" ]]; then
+        if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "cpuAggregator validation write-back" \
+            wait_rs_config_value rs-namespace-config cpuAggregator "$original_cpu"; then
+            log_error "  cpuAggregator=[M80] was not written back as $original_cpu"
+            ((errors++)) || true
+        fi
+    else
+        log_warn "  rs-namespace-config had no cpuAggregator, so this case cannot wait for the write-back"
+    fi
+    if ! wait_rs_config_value rs-namespace-config evaluationInterval "$case_interval"; then
+        log_error "  the aggregator write-back reverted the valid evaluationInterval=$case_interval"
+        ((errors++)) || true
+    fi
+
+    log_substep "Case 4: virtualization ConfigMap cache is isolated"
+    ns_before_virt=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" evaluationInterval 2>/dev/null || true)
+    patch_rs_rule_config rs-virt-config evaluationInterval 3m || {
+        rs_interval_phase_abort "Could not submit the virtualization validation case"
+        return 1
+    }
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "virtualization interval rejection" \
+        wait_rs_config_value rs-virt-config evaluationInterval "$original_virt_interval"; then
+        log_error "  rs-virt-config evaluationInterval=3m was not written back as $original_virt_interval"
+        ((errors++)) || true
+    fi
+    actual=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" evaluationInterval 2>/dev/null || true)
+    if [[ "$actual" != "$ns_before_virt" ]]; then
+        log_error "  the virtualization rejection changed rs-namespace-config evaluationInterval ($ns_before_virt -> ${actual:-<absent>})"
+        ((errors++)) || true
+    fi
+
+    placement_now_ns=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" '{.data.placementConfiguration}' 2>/dev/null || true)
+    placement_now_virt=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" '{.data.placementConfiguration}' 2>/dev/null || true)
+    if [[ "$placement_now_ns" != "$original_placement_ns" ]]; then
+        log_error "  validation write-back changed the placementConfiguration of rs-namespace-config"
+        ((errors++)) || true
+    fi
+    if [[ "$placement_now_virt" != "$original_placement_virt" ]]; then
+        log_error "  validation write-back changed the placementConfiguration of rs-virt-config"
+        ((errors++)) || true
+    fi
+    if [[ -n "$original_mem" ]]; then
+        actual=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" memoryAggregator 2>/dev/null || true)
+        if [[ "$actual" != "$original_mem" ]]; then
+            log_error "  validation write-back changed memoryAggregator ($original_mem -> ${actual:-<absent>})"
+            ((errors++)) || true
+        fi
+    fi
+
+    log_substep "Restoring captured ConfigMaps"
+    restore_rs_rule_config rs-namespace-config "$original_ns" || ((errors++)) || true
+    restore_rs_rule_config rs-virt-config "$original_virt" || ((errors++)) || true
+    restore_5m=$(rs_rule_config_get "$original_ns" evaluationInterval 2>/dev/null || true); restore_5m="${restore_5m:-$RS_EVAL_INTERVAL_DEFAULT}"
+    restore_1d=$(rs_rule_config_get "$original_ns" evaluationInterval1d 2>/dev/null || true); restore_1d="${restore_1d:-$RS_EVAL_INTERVAL_1D_DEFAULT}"
+    restore_virt_5m=$(rs_rule_config_get "$original_virt" evaluationInterval 2>/dev/null || true); restore_virt_5m="${restore_virt_5m:-$RS_EVAL_INTERVAL_DEFAULT}"
+    restore_virt_1d=$(rs_rule_config_get "$original_virt" evaluationInterval1d 2>/dev/null || true); restore_virt_1d="${restore_virt_1d:-$RS_EVAL_INTERVAL_1D_DEFAULT}"
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "restored validation intervals" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-namespace-prometheus-rules "$restore_5m" "$restore_1d"; then
+        log_error "  restored namespace intervals $restore_5m/$restore_1d did not render on every target"
+        ((errors++)) || true
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "restored virtualization validation intervals" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-virt-prometheus-rules "$restore_virt_5m" "$restore_virt_1d"; then
+        log_error "  restored virtualization intervals $restore_virt_5m/$restore_virt_1d did not render on every target"
+        ((errors++)) || true
+    fi
+    if (( errors > 0 )); then
+        PHASE_FAIL_REASON="$errors evaluation interval validation assertion(s) failed"
+        return 1
+    fi
+    return 0
+}
+
+# Phase 10d: interval defaults and no-backfill. Disabling and re-enabling
+# namespace right-sizing recreates rs-namespace-config, which must carry the
+# default intervals. Removing the interval keys from an existing ConfigMap must
+# not make the operator write them back (a recommendationPercentage witness
+# proves MCOA reconciled the change), and the defaults must render. A legal but
+# wasteful ordering (rolling 30m, daily 15m) must be accepted. Restores the
+# captured ConfigMaps; e2e_on_exit also covers an interruption while
+# rs-namespace-config is deleted.
+# Cluster changes: rs_eval_interval_gate's, plus toggling namespace
+#   right-sizing in the MCO CR (MCO deletes and recreates rs-namespace-config)
+#   and edits to rs-namespace-config.
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (from the gate).
+phase_10d() {
+    rs_eval_interval_gate || return $?
+    local errors=0 original_ns fresh removed rv_before rv_after witness=123 actual
+    capture_rs_rule_configs
+    original_ns="$E2E_CAPTURED_NS_RULE_CONFIG"
+    [[ -n "$original_ns" ]] || { PHASE_FAIL_REASON="rs-namespace-config is required"; return 1; }
+
+    log_substep "Checking defaults on a newly recreated ConfigMap"
+    patch_rs_features false true || {
+        rs_interval_phase_abort "Could not disable namespace right-sizing"
+        return 1
+    }
+    if ! wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace ConfigMap deletion" \
+        not_resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
+        patch_rs_features true true || true
+        rs_interval_phase_abort "rs-namespace-config was not deleted after disabling namespace right-sizing"
+        return 1
+    fi
+    patch_rs_features true true || {
+        rs_interval_phase_abort "Could not re-enable namespace right-sizing"
+        return 1
+    }
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace ConfigMap recreation" \
+        resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || {
+        rs_interval_phase_abort "rs-namespace-config was not recreated after re-enabling namespace right-sizing"
+        return 1
+    }
+    fresh=$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)
+    [[ -n "$fresh" ]] || {
+        rs_interval_phase_abort "Could not read the recreated rs-namespace-config"
+        return 1
+    }
+    actual=$(rs_rule_config_get "$fresh" evaluationInterval 2>/dev/null || true)
+    if [[ "$actual" != "$RS_EVAL_INTERVAL_DEFAULT" ]]; then
+        log_error "  the recreated ConfigMap has evaluationInterval=${actual:-<absent>}, expected $RS_EVAL_INTERVAL_DEFAULT"
+        ((errors++)) || true
+    fi
+    actual=$(rs_rule_config_get "$fresh" evaluationInterval1d 2>/dev/null || true)
+    if [[ "$actual" != "$RS_EVAL_INTERVAL_1D_DEFAULT" ]]; then
+        log_error "  the recreated ConfigMap has evaluationInterval1d=${actual:-<absent>}, expected $RS_EVAL_INTERVAL_1D_DEFAULT"
+        ((errors++)) || true
+    fi
+
+    log_substep "Checking no-backfill on an existing ConfigMap"
+    # One patch removes both interval keys and sets the witness percentage.
+    if ! removed=$(rs_rule_config_unset "$fresh" evaluationInterval) || \
+       ! removed=$(rs_rule_config_unset "$removed" evaluationInterval1d) || \
+       ! removed=$(rs_rule_config_set "$removed" recommendationPercentage "$witness") || \
+       ! patch_rs_rule_config_blob rs-namespace-config "$removed"; then
+        rs_interval_phase_abort "Could not remove the interval keys for the no-backfill case"
+        return 1
+    fi
+    rv_before=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" '{.metadata.resourceVersion}' 2>/dev/null || true)
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "positive no-backfill witness" \
+        mcoa_manifestwork_rule_has_percentage acm-rs-namespace-prometheus-rules "$witness"; then
+        log_error "  the witness recommendationPercentage=$witness did not render on every namespace target"
+        ((errors++)) || true
+    fi
+    rv_after=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" '{.metadata.resourceVersion}' 2>/dev/null || true)
+    if [[ -z "$rv_before" || "$rv_after" != "$rv_before" ]]; then
+        log_error "  rs-namespace-config was written after the witness patch (resourceVersion ${rv_before:-?} -> ${rv_after:-?}); the operator backfilled it"
+        ((errors++)) || true
+    fi
+    actual=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" evaluationInterval 2>/dev/null || true)
+    if [[ -n "$actual" ]]; then
+        log_error "  evaluationInterval was backfilled ($actual)"
+        ((errors++)) || true
+    fi
+    actual=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" evaluationInterval1d 2>/dev/null || true)
+    if [[ -n "$actual" ]]; then
+        log_error "  evaluationInterval1d was backfilled ($actual)"
+        ((errors++)) || true
+    fi
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "default rendered intervals without backfill" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-namespace-prometheus-rules \
+        "$RS_EVAL_INTERVAL_DEFAULT" "$RS_EVAL_INTERVAL_1D_DEFAULT"; then
+        log_error "  the default intervals did not render on every namespace target"
+        ((errors++)) || true
+    fi
+
+    log_substep "Checking legal but wasteful evaluation ordering"
+    patch_rs_intervals rs-namespace-config 30m 15m || {
+        rs_interval_phase_abort "Could not submit the wasteful-ordering case"
+        return 1
+    }
+    if ! wait_until "$TIMEOUT_RS_INTERVAL_PROPAGATION" 5 "wasteful ordering ManifestWork render" \
+        mcoa_manifestwork_rule_has_intervals acm-rs-namespace-prometheus-rules 30m 15m; then
+        log_error "  rolling=30m and daily=15m did not render on every namespace target"
+        ((errors++)) || true
+    fi
+    # The render shows that MCOA reconciled the values; they must still be set.
+    if ! wait_rs_config_value rs-namespace-config evaluationInterval 30m || \
+       ! wait_rs_config_value rs-namespace-config evaluationInterval1d 15m; then
+        log_error "  MCOA rewrote the legal rolling=30m and daily=15m ordering"
+        ((errors++)) || true
+    fi
+    if mcoa_log_contains "evaluationInterval"; then
+        log_info "  MCOA ordering log observed (absence is not a failure)"
+    else
+        log_info "  MCOA ordering log not observed (absence is not evidence; Logger.Info may be trimmed)"
+    fi
+
+    log_substep "Restoring captured ConfigMaps"
+    restore_captured_rs_configs || ((errors++)) || true
+    if (( errors > 0 )); then
+        PHASE_FAIL_REASON="$errors evaluation interval default/no-backfill assertion(s) failed"
         return 1
     fi
     return 0
@@ -3582,6 +5290,14 @@ phase_19() {
     return 0
 }
 
+# Phase 20 (--data-plane): hub Thanos has the acm_rs:namespace:* metrics of
+# each phase 17 namespace, and their CPU and memory recommendations classify
+# as expected. A failed hub classification is re-checked against the spoke's
+# tier-1 metrics, with the recommendation computed from usage and the
+# recommendationPercentage of rs-namespace-config (110 when unset or unreadable).
+# Cluster changes: none; switches to the hub context and may start a local
+#   Thanos port-forward (stopped at the end).
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_20() {
     if [[ "$DATA_PLANE" != "true" && -z "$SELECTED_PHASES" ]]; then
         PHASE_SKIP_REASON="Use --data-plane to enable"
@@ -3612,9 +5328,9 @@ phase_20() {
     # Namespace classification pairs: (namespace, expected_class, cpu_mode, mem_mode)
     # cpu_mode/mem_mode: "hard" or "soft"
     local -a ns_tests=(
-        "$RS_NS_WORKLOAD_NS:underestimated:soft:soft"
+        "$RS_NS_WORKLOAD_NS:underestimated:hard:hard"
         "$RS_NS_OVERESTIMATED_NS:overestimated:hard:hard"
-        "$RS_NS_IDEAL_NS:ideal:skip:hard"
+        "$RS_NS_IDEAL_NS:ideal:hard:hard"
     )
 
     for entry in "${ns_tests[@]}"; do
@@ -3672,9 +5388,9 @@ phase_20() {
                 spoke_cpu_usage=$(spoke_query_metric "acm_rs:namespace:cpu_usage:5m" "namespace=\"$ns\"")
                 # recommendation:5m doesn't exist at tier-1 — compute from usage * (rp/100)
                 local rp
-                rp=$($KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" \
-                    -o jsonpath='{.data.prometheusRuleConfig}' --request-timeout=10s 2>/dev/null | \
-                    jq -r '.recommendationPercentage // 110' 2>/dev/null || echo "110")
+                rp=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null || true)" \
+                    recommendationPercentage 2>/dev/null || true)
+                [[ -z "$rp" || "$rp" == "0" ]] && rp="110"
                 spoke_mem_rec=""
                 if [[ -n "$spoke_mem_usage" ]]; then
                     spoke_mem_rec=$(awk "BEGIN {printf \"%.0f\", $spoke_mem_usage * ($rp / 100)}")
@@ -3860,6 +5576,15 @@ phase_20p() {
     return 0
 }
 
+# Phase 21 (--data-plane, not with --skip-vm): hub Thanos has the
+# acm_rs_vm:namespace:* metrics of each phase 18 VM, and their CPU and memory
+# recommendations classify as expected. A failed hub classification is
+# re-checked against the spoke's tier-1 metrics, with the recommendation
+# computed from usage and the recommendationPercentage of rs-virt-config (110
+# when unset or unreadable).
+# Cluster changes: none; switches to the hub context and may start a local
+#   Thanos port-forward (stopped at the end).
+# Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_21() {
     if [[ "$DATA_PLANE" != "true" && -z "$SELECTED_PHASES" ]]; then
         PHASE_SKIP_REASON="Use --data-plane to enable"
@@ -3898,17 +5623,26 @@ phase_21() {
     # (floor(request - reco) < 0, i.e. usage > request/1.1 ≈ 90.9%), under which underestimation IS
     # achievable — that is validated separately in phase_21a with the cpu-underest-vm / mem-underest-vm
     # fixtures. Do not "fix" this list to expect underestimated here.
+    # (vm_name, expected_MEMORY_class, expected_CPU_class, soft, expected_mem_request_gi)
+    # CPU is asserted separately from memory because a VM can legitimately differ on the two
+    # axes. rhel-vm1 is the case in point: memhold.service holds ~2900MiB (memory=ideal) while
+    # burning almost no CPU (cpu=overestimated, measured 0.102 and 0.123 on two runs). That is
+    # the fixture behaving correctly, not a defect — do not "fix" it to ideal. If you ever add
+    # CPU load to rhel-vm1, update its expected CPU class here too.
+    # NOTE: no VM can be expected "underestimated" on CPU here — cpu_request is the guest vCPU
+    # COUNT and usage is capped at it, so the ratio maxes at 1.1 and never crosses the 1.2
+    # cutoff. Floor-based CPU underestimation is validated in phase_21a instead.
     local -a vm_tests=(
-        "fedora-vm-1:ideal:false:4"
-        "fedora-vm-2:overestimated:false:4"
-        "rhel-vm1:ideal:true:4"
+        "fedora-vm-1:ideal:ideal:false:4"
+        "fedora-vm-2:overestimated:overestimated:false:4"
+        "rhel-vm1:ideal:overestimated:false:4"
     )
 
     for entry in "${vm_tests[@]}"; do
-        IFS=: read -r vm_name expected_class is_soft expected_mem_gi <<< "$entry"
+        IFS=: read -r vm_name expected_class expected_cpu_class is_soft expected_mem_gi <<< "$entry"
         local label_selector="name=\"$vm_name\",namespace=\"$RS_VM_WORKLOAD_NS\""
 
-        log_substep "Checking VM $vm_name (expected: $expected_class)"
+        log_substep "Checking VM $vm_name (expected: memory=$expected_class cpu=$expected_cpu_class)"
 
         local val_cpu_request="" val_cpu_usage="" val_cpu_recommendation=""
         local val_memory_request="" val_memory_usage="" val_memory_recommendation=""
@@ -3962,9 +5696,9 @@ phase_21() {
                 spoke_cpu_usage=$(spoke_query_metric "acm_rs_vm:namespace:cpu_usage:5m" "name=\"$vm_name\",namespace=\"$RS_VM_WORKLOAD_NS\"")
                 # recommendation:5m doesn't exist at tier-1 — compute from usage * (rp/100)
                 local rp
-                rp=$($KUBE_CLI get configmap rs-namespace-config -n "$OBS_NAMESPACE" \
-                    -o jsonpath='{.data.prometheusRuleConfig}' --request-timeout=10s 2>/dev/null | \
-                    jq -r '.recommendationPercentage // 110' 2>/dev/null || echo "110")
+                rp=$(rs_rule_config_get "$(rs_rule_config_from_cluster rs-virt-config "$OBS_NAMESPACE" 2>/dev/null || true)" \
+                    recommendationPercentage 2>/dev/null || true)
+                [[ -z "$rp" || "$rp" == "0" ]] && rp="110"
                 spoke_mem_rec=""
                 if [[ -n "$spoke_mem_usage" ]]; then
                     spoke_mem_rec=$(awk "BEGIN {printf \"%.0f\", $spoke_mem_usage * ($rp / 100)}")
@@ -3989,7 +5723,13 @@ phase_21() {
                             spoke_cpu_class=$(classify_recommendation "$spoke_cpu_rec" "$spoke_cpu_req")
                             local spoke_cpu_ratio
                             spoke_cpu_ratio=$(awk "BEGIN {printf \"%.3f\", $spoke_cpu_rec / $spoke_cpu_req}")
-                            log_info "  Spoke CPU: $spoke_cpu_class (ratio=$spoke_cpu_ratio) — informational"
+                            log_info "  Spoke CPU: $spoke_cpu_class (ratio=$spoke_cpu_ratio)"
+                            # The hub-side CPU assert below is skipped when the fallback fires,
+                            # so assert here instead — otherwise stale tier-2 data silently
+                            # disables VM CPU coverage entirely.
+                            assert_classification "cpu" "$expected_cpu_class" \
+                                "$spoke_cpu_rec" "$spoke_cpu_req" "$vm_name (spoke)" "$is_soft" || \
+                                ((errors++)) || true
                         fi
                     else
                         log_error "  Spoke Prometheus (tier-1): memory_request=$(format_bytes "$spoke_mem_req") — also inflated, fix not applied"
@@ -4013,15 +5753,14 @@ phase_21() {
             fi
         fi
 
-        # CPU classification — informational only under the ratio classifier (cpu usage is capped at
-        # the vCPU count, so ratio maxes at 1.1 and never reaches the 1.2 "underestimated" cutoff).
-        # Floor-based CPU underestimation (usage > request/1.1) is validated in phase_21a instead.
+        # CPU classification. ideal/overestimated ARE reachable and stable (fedora-vm-1 measured
+        # 1.095/1.095, fedora-vm-2 0.042/0.047, rhel-vm1 0.102/0.123 across two runs), so they are
+        # asserted against expected_cpu_class. Only "underestimated" is unreachable here — see the
+        # note on vm_tests above; phase_21a covers it with the floor-based panel query.
         if [[ "$spoke_fallback_needed" != "true" && -n "$val_cpu_request" && -n "$val_cpu_recommendation" ]]; then
-            local cpu_class
-            cpu_class=$(classify_recommendation "$val_cpu_recommendation" "$val_cpu_request")
-            local cpu_ratio
-            cpu_ratio=$(awk "BEGIN {printf \"%.3f\", $val_cpu_recommendation / $val_cpu_request}")
-            log_info "  $vm_name cpu: $cpu_class (ratio=$cpu_ratio) — VM CPU capped at vCPU count"
+            assert_classification "cpu" "$expected_cpu_class" \
+                "$val_cpu_recommendation" "$val_cpu_request" "$vm_name" "$is_soft" || \
+                ((errors++)) || true
         fi
     done
 
@@ -4039,8 +5778,12 @@ phase_21() {
 # Validates that stat panel queries (total overestimation/underestimation)
 # produce values consistent with sum(table panel per-VM values).
 # Source: multicluster-observability-addon/internal/perses/panels/rightsizing/vm-panels.go
-# Stat panels: lines 72-134 (VMTotalCPU/MemOverestimation/UnderestimationPanel)
-# Table panels: lines 181-344 (query #5 = overestimation/underestimation column)
+# Stat panels: VMTotal{CPU,Mem}{Over,Under}estimationPanel. The STAT_* templates are those queries
+#   WITHOUT the " @ end()" pinning MCOA added in #620/#621/#623: 21a and 21b Step 6 run them as
+#   instant queries, where @ end() is the evaluation time, so the results are identical. Perses
+#   runs the stat queries as range queries; phase 21b Steps 0 and 7 check the deployed, pinned
+#   queries that way, and Step 0 warns when a deployed query no longer matches its template.
+# Table panels: VM{CPU,Mem}{Over,Under}estimationTablePanel (query #5 = the estimation column).
 # If queries change in vm-panels.go, update these templates.
 # =============================================================================
 
@@ -4094,9 +5837,49 @@ subst_dashboard_vars() {
     local tmpl="$1" cluster="$2" profile="$3" namespace="$4" days="$5"
     echo "$tmpl" | sed \
         -e "s/\\\$cluster/$cluster/g" \
+        -e "s/\\\$cpu_profile/$profile/g" \
+        -e "s/\\\$memory_profile/$profile/g" \
         -e "s/\\\$profile/$profile/g" \
         -e "s/\\\$namespace/$namespace/g" \
         -e "s/\\\$days/$days/g"
+}
+
+# The deployed VM overview PersesDashboard spec, set by load_vm_overview_dashboard.
+VM_OVERVIEW_DASHBOARD_JSON=""
+
+# Loads the deployed VM overview PersesDashboard (the one with the "Total …" stat panels).
+# v1alpha1 keeps the dashboard inline in .spec; v1alpha2 nests it under .spec.config.
+load_vm_overview_dashboard() {
+    VM_OVERVIEW_DASHBOARD_JSON=$($KUBE_CLI --context="$HUB_CONTEXT" --request-timeout=10s \
+        get persesdashboard "${RS_VM_DASHBOARDS[0]}" -n "$ANALYTICS_NAMESPACE" -o json 2>/dev/null | \
+        jq -c '(.spec.config // .spec)' 2>/dev/null) || VM_OVERVIEW_DASHBOARD_JSON=""
+    [[ -n "$VM_OVERVIEW_DASHBOARD_JSON" && "$VM_OVERVIEW_DASHBOARD_JSON" != "null" ]]
+}
+
+# Prints the StatChart panel with this title from the loaded dashboard, or nothing.
+vm_stat_panel_json() {
+    jq -c --arg t "${1:-}" \
+        '[(.panels // {})[] | select(.spec.plugin.kind == "StatChart" and .spec.display.name == $t)][0] // empty' \
+        <<< "$VM_OVERVIEW_DASHBOARD_JSON" 2>/dev/null || true
+}
+
+# Adds name="<vm>" to every selector of a substituted VM dashboard query, so it only sees that VM.
+# Every selector in the VM panels ends with namespace=~"…"}.
+scope_query_to_vm() {
+    echo "${1:-}" | sed "s/namespace=~\"\([^\"]*\)\"}/namespace=~\"\1\", name=\"${2:-}\"}/g"
+}
+
+# Counts the fixed-string occurrences of $1 in $2.
+count_matches() { { grep -oF -- "${1:-}" <<< "${2:-}" || true; } | wc -l | tr -d ' '; }
+
+# The STAT_*_TMPL that mirrors the stat panel with this title (bash 3.2: no associative arrays).
+stat_template_for_title() {
+    case "${1:-}" in
+        "Total CPU Overestimation")     echo "$STAT_CPU_OVEREST_TMPL" ;;
+        "Total CPU Underestimation")    echo "$STAT_CPU_UNDEREST_TMPL" ;;
+        "Total Memory Overestimation")  echo "$STAT_MEM_OVEREST_TMPL" ;;
+        "Total Memory Underestimation") echo "$STAT_MEM_UNDEREST_TMPL" ;;
+    esac
 }
 
 assert_stat_table_match() {
@@ -4196,6 +5979,7 @@ phase_21a() {
     # (assert_stat_table_match treats "both empty" as a trivial MATCH — that would silently pass even
     # if the cpu-underest-vm / mem-underest-vm fixtures failed to load or stopped underestimating).
     local cpu_underest_stat="" mem_underest_stat=""
+    local cpu_overest_stat="" mem_overest_stat=""
 
     for entry in "${pairs[@]}"; do
         IFS=: read -r label stat_tmpl_name table_tmpl_name <<< "$entry"
@@ -4213,6 +5997,8 @@ phase_21a() {
 
         [[ "$label" == "CPU Underestimation" ]] && cpu_underest_stat="$stat_val"
         [[ "$label" == "Memory Underestimation" ]] && mem_underest_stat="$stat_val"
+        [[ "$label" == "CPU Overestimation" ]] && cpu_overest_stat="$stat_val"
+        [[ "$label" == "Memory Overestimation" ]] && mem_overest_stat="$stat_val"
     done
 
     # Explicit non-empty coverage: the cpu-underest-vm and mem-underest-vm fixtures are deployed by
@@ -4241,6 +6027,27 @@ phase_21a() {
         log_warn "  Memory Underestimation: mem-underest-vm not running — skipping non-empty assertion"
     fi
 
+    # Same non-empty coverage for the OVERestimation panels. fedora-vm-2 is deployed by phase 18
+    # as the overestimated fixture (measured 2026-08-30: cpu stat=2, memory stat=7 GiB), so an
+    # empty stat here means the panel stopped reporting — which assert_stat_table_match would
+    # otherwise pass as a trivial "both empty" MATCH.
+    if vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" fedora-vm-2; then
+        if [[ -n "$cpu_overest_stat" ]] && awk "BEGIN {exit !($cpu_overest_stat > 0)}"; then
+            log_success "  CPU Overestimation: panel is reporting (stat=$cpu_overest_stat)"
+        else
+            log_error "  CPU Overestimation: fedora-vm-2 running but stat='${cpu_overest_stat:-empty}' (expected > 0)"
+            ((errors++)) || true
+        fi
+        if [[ -n "$mem_overest_stat" ]] && awk "BEGIN {exit !($mem_overest_stat > 0)}"; then
+            log_success "  Memory Overestimation: panel is reporting (stat=$(format_bytes "$mem_overest_stat"))"
+        else
+            log_error "  Memory Overestimation: fedora-vm-2 running but stat='${mem_overest_stat:-empty}' (expected > 0)"
+            ((errors++)) || true
+        fi
+    else
+        log_warn "  Overestimation panels: fedora-vm-2 not running — skipping non-empty assertions"
+    fi
+
     stop_thanos_port_forward
 
     if [[ $errors -gt 0 ]]; then
@@ -4251,9 +6058,307 @@ phase_21a() {
 }
 
 # =============================================================================
-# Phase 21b: Stopped VM Exclusion (ACM-41141 regression test)
+# Phase 21b helpers: Perses stat-panel check (MCOA #620 main, #621 release-5.0, #623 release-2.17)
+# Perses runs StatChart queries as range queries and shows the last non-null point
+# ("last-number"); Table queries run as instant queries at the range end. MCOA pins the four
+# "Total …" stat queries with @ end() so a stopped VM leaves the stat totals when it leaves the
+# tables. In MCOA mode these helpers read the deployed VM overview dashboard and check that:
+#   Step 0  every stat panel is pinned (and still matches its STAT_*_TMPL), and the hub query path
+#           keeps @ end() fixed across a dashboard-length (1 week) range;
+#   Step P  both overestimation panels count the running test VM (so Step 7 cannot pass vacuously);
+#   Step 7  after the stop, neither counts it anywhere in a range that spans the stop, while the
+#           pre-fix query (no @ end()) still shows its stale value (so Step 7 would catch a regression).
+# State lives in VSC_* globals, reset at the start of every 21b run (set -u safe on bash 3.2).
+# If MCOA moves to the Perses per-query "instant" option, revisit the pin rule in Step 0.
+# =============================================================================
+
+VSC_ON=false
+VSC_NOTE=""
+VSC_ERRORS=0
+VSC_ALL_TITLES=("Total CPU Overestimation" "Total CPU Underestimation" "Total Memory Overestimation" "Total Memory Underestimation")
+VSC_TITLES=("Total CPU Overestimation" "Total Memory Overestimation")
+VSC_QUERIES=("" "")
+VSC_PINNED=(false false)
+VSC_READY=(false false)
+
+vm_stat_check_reset() {
+    VSC_ON=false
+    VSC_NOTE=""
+    VSC_ERRORS=0
+    VSC_QUERIES=("" "")
+    VSC_PINNED=(false false)
+    VSC_READY=(false false)
+}
+
+vsc_error() {
+    log_error "  $*"
+    ((VSC_ERRORS++)) || true
+}
+
+# Suffix for a 21b fail reason when Perses stat-panel checks failed before an early return.
+vsc_fail_suffix() {
+    if [[ ${VSC_ERRORS:-0} -gt 0 ]]; then
+        echo "; $VSC_ERRORS Perses stat-panel check(s) failed (MCOA #620/#621/#623)"
+    fi
+}
+
+# Step 0: gate, static checks of the deployed dashboard, template drift, the 1-week @ end() path
+# check, and the two scoped overestimation queries that Step P and Step 7 use.
+vm_stat_check_prepare() {
+    local mode="${1:-}" test_vm="${2:-}" cluster="${3:-}" profile="${4:-}" namespace="${5:-}" days="${6:-}"
+    local dashboard="${RS_VM_DASHBOARDS[0]}"
+
+    log_substep "Perses stat panels on persesdashboard/$dashboard (MCOA #620/#621/#623)"
+    if [[ "$SKIP_PERSES_CHECK" == "true" ]]; then
+        VSC_NOTE="Perses stat check skipped (--skip-perses-check)"
+        log_info "  $VSC_NOTE"
+        return 0
+    fi
+    if [[ "$mode" != "mcoa" ]]; then
+        if load_vm_overview_dashboard; then
+            log_warn "  persesdashboard/$dashboard exists in MCO mode (left over from MCOA mode?) — not checked"
+        fi
+        VSC_NOTE="Perses stat check skipped (MCO mode: Grafana stat panels are instant)"
+        log_info "  $VSC_NOTE"
+        return 0
+    fi
+    if ! load_vm_overview_dashboard; then
+        vsc_error "persesdashboard/$dashboard not found in $ANALYTICS_NAMESPACE (use --skip-perses-check to skip)"
+        return 0
+    fi
+
+    local n_stat
+    n_stat=$(jq '[(.panels // {})[] | select(.spec.plugin.kind == "StatChart")] | length' \
+        <<< "$VM_OVERVIEW_DASHBOARD_JSON" 2>/dev/null) || n_stat=0
+    if [[ "$n_stat" != "4" ]]; then
+        vsc_error "expected 4 stat panels, found ${n_stat:-0} (dashboard layout changed)"
+    fi
+
+    local title panel n_queries calc instant q q_norm tmpl i n_sel n_scoped
+    for title in "${VSC_ALL_TITLES[@]}"; do
+        # Index into VSC_TITLES; -1 for the underestimation panels (static checks only).
+        i=-1
+        [[ "$title" == "${VSC_TITLES[0]}" ]] && i=0
+        [[ "$title" == "${VSC_TITLES[1]}" ]] && i=1
+
+        panel=$(vm_stat_panel_json "$title")
+        if [[ -z "$panel" ]]; then
+            vsc_error "stat panel '$title' not found"
+            continue
+        fi
+        n_queries=$(jq '.spec.queries | length' <<< "$panel" 2>/dev/null) || n_queries=0
+        calc=$(jq -r '.spec.plugin.spec.calculation // empty' <<< "$panel" 2>/dev/null) || calc=""
+        if [[ "$n_queries" != "1" || "$calc" != "last-number" ]]; then
+            vsc_error "'$title': expected 1 query and calculation last-number, found $n_queries and '${calc:-none}' (this check emulates exactly that)"
+            continue
+        fi
+        instant=$(jq -r '.spec.queries[0].spec.plugin.spec.instant // false' <<< "$panel" 2>/dev/null) || instant=false
+        q=$(jq -r '.spec.queries[0].spec.plugin.spec.query // empty' <<< "$panel" 2>/dev/null) || q=""
+        if [[ "$instant" == "true" ]]; then
+            log_warn "  '$title' runs as an instant query — pinning not needed; relies on Perses honoring spec.instant (plugin >= 0.59), not verified"
+            VSC_NOTE="${VSC_NOTE:+$VSC_NOTE; }'$title' relies on Perses spec.instant (not verified)"
+            continue
+        fi
+
+        # Same rule as the MCOA unit test: both [$days:] subqueries and the running filter pinned.
+        if [[ "$(count_matches '[$days:] @ end()' "$q")" == "2" && "$q" == *'} @ end() > 0) > 0)'* ]]; then
+            log_success "  '$title': pinned with @ end()"
+            [[ $i -ge 0 ]] && VSC_PINNED[i]=true
+        else
+            vsc_error "'$title' is not pinned with @ end() — MCOA image lacks #620/#621/#623?"
+        fi
+
+        # Drift: without @ end() the deployed query must equal the template 21a and Step 6 use.
+        q_norm=${q//" @ end()"/}
+        q_norm=${q_norm//\$cpu_profile/\$profile}
+        q_norm=${q_norm//\$memory_profile/\$profile}
+        tmpl=$(stat_template_for_title "$title")
+        if [[ "$q_norm" != "$tmpl" ]]; then
+            log_warn "  '$title' no longer matches its STAT_*_TMPL template — update the template (21a and Step 6 compare against it)"
+        fi
+
+        [[ $i -ge 0 ]] || continue
+        q=$(subst_dashboard_vars "$q" "$cluster" "$profile" "$namespace" "$days")
+        if [[ "$q" == *'$'* ]]; then
+            vsc_error "'$title': unsubstituted variable left in the query"
+            continue
+        fi
+        q=$(scope_query_to_vm "$q" "$test_vm")
+        n_sel=$(count_matches 'namespace=~"' "$q")
+        n_scoped=$(count_matches "name=\"$test_vm\"" "$q")
+        if [[ "$n_sel" != "$n_scoped" || "$n_scoped" -lt 3 ]]; then
+            vsc_error "'$title': could not scope the query to $test_vm ($n_scoped of $n_sel selectors)"
+            continue
+        fi
+        VSC_QUERIES[i]="$q"
+        VSC_ON=true
+    done
+
+    if [[ "$VSC_ON" == "true" ]]; then
+        vm_stat_check_path
+    fi
+    return 0
+}
+
+# Step 0e: the hub query path must keep @ end() at the range end across a dashboard-length range
+# (1 week, the dashboard default), through the query-frontend's day splits. Uses no stored data:
+# every point of max_over_time(vector(time())[1m:1m] @ end()) must equal E. This exercises the
+# subquery form of @ end(); the stat queries also use the selector form, which Thanos rewrites in
+# the same function (query-frontend split_by_interval.go).
+vm_stat_check_path() {
+    local expr='max_over_time(vector(time())[1m:1m] @ end())'
+    local E m n_series n_points n_bad first last probe
+    E=$(aligned_now 600)
+    if ! m=$(thanos_query_range "$expr" $((E - 604800)) "$E" 600); then
+        vsc_error "1-week @ end() path check: query failed"
+        return 0
+    fi
+    n_series=$(jq 'length' <<< "$m" 2>/dev/null) || n_series=0
+    n_points=$(jq '[.[0].values[]?] | length' <<< "$m" 2>/dev/null) || n_points=0
+    n_bad=$(jq --arg e "$E" '[.[0].values[]? | select(.[1] != $e)] | length' <<< "$m" 2>/dev/null) || n_bad=-1
+    if [[ "$n_series" == "1" && "${n_points:-0}" -gt 0 && "$n_bad" == "0" ]]; then
+        log_success "  1-week range: @ end() stays at the range end ($n_points points)"
+        return 0
+    fi
+    first=$(jq -r '.[0].values[0][1] // "none"' <<< "$m" 2>/dev/null) || first="none"
+    last=$(jq -r '.[0].values[-1][1] // "none"' <<< "$m" 2>/dev/null) || last="none"
+    # One point at E (no split, nothing to align) tells an engine difference from a split problem.
+    probe=""
+    if m=$(thanos_query_range "$expr" "$E" "$E" 60); then
+        probe=$(range_last "$m")
+    fi
+    if [[ -n "$probe" && "$probe" != "$E" ]]; then
+        vsc_error "1-week @ end() path check: the query engine evaluates @ end() at $probe, not $E — stat panels can show stale values"
+    else
+        vsc_error "1-week @ end() path check: $n_series series, $n_bad of $n_points points differ from $E (first=$first last=$last) — the query-frontend split/alignment does not keep @ end() fixed; stat panels can show stale values"
+    fi
+    return 0
+}
+
+# Step P baseline: every scoped overestimation query must count the running test VM, so the
+# post-stop checks cannot pass for a query that never matched it. Returns 0 when all are ready.
+vm_stat_check_baseline() {
+    local i E m v all_ready=0
+    for i in 0 1; do
+        [[ -n "${VSC_QUERIES[i]:-}" ]] || continue
+        [[ "${VSC_READY[i]:-false}" == "true" ]] && continue
+        E=$(aligned_now 60)
+        if ! m=$(thanos_query_range "${VSC_QUERIES[i]}" $((E - 900)) "$E" 60); then
+            all_ready=1
+            continue
+        fi
+        v=$(range_last "$m")
+        if [[ -n "$v" ]] && awk "BEGIN {exit !($v > 0)}"; then
+            VSC_READY[i]=true
+            log_success "  '${VSC_TITLES[i]}' counts the running VM (value=$v)"
+        else
+            all_ready=1
+        fi
+    done
+    return $all_ready
+}
+
+# Step 7: with the test VM stopped and the hub no longer counting it as running, the deployed
+# (pinned) stat queries must count it nowhere in a range that spans the stop, evaluated as a range
+# query like Perses does. The pre-fix query (no @ end()) must still show its stale value, which
+# proves the range covers the VM's running period, i.e. that this check would catch a regression.
+vm_stat_check_after_stop() {
+    local test_vm="${1:-}" cluster="${2:-}" namespace="${3:-}" stop_ts="${4:-0}" hub_clear_ts="${5:-0}"
+    [[ "$VSC_ON" == "true" ]] || return 0
+
+    log_substep "Perses stat panels with $test_vm stopped (range queries, like Perses)"
+    # 7a: the end E sent below is already a multiple of the step, so the query-frontend's step
+    # alignment cannot move it. Wait once (at most 120 s) until E is past the hub clear.
+    local now_e wait_s
+    now_e=$(aligned_now 60)
+    wait_s=$(( hub_clear_ts + 5 - now_e ))
+    if [[ $wait_s -gt 0 ]]; then
+        wait_s=$(( (wait_s + 59) / 60 * 60 ))
+        [[ $wait_s -gt 120 ]] && wait_s=120
+        log_info "  Waiting ${wait_s}s so the range end is past the moment the hub stopped counting $test_vm"
+        sleep "$wait_s"
+    fi
+
+    local start=$(( (stop_ts - 900) / 60 * 60 ))
+    local running_q="max by (name, namespace) (kubevirt_vm_running_status_last_transition_timestamp_seconds{cluster=\"$cluster\", namespace=~\"$namespace\", name=\"$test_vm\"} > 0) > 0"
+    local i title q E m state v attempt diag old_q
+    for i in 0 1; do
+        [[ "${VSC_READY[i]:-false}" == "true" ]] || continue
+        title="${VSC_TITLES[i]}"
+        q="${VSC_QUERIES[i]}"
+
+        # 7b: the deployed query. The sentinel makes "counted nowhere" a positive signal.
+        state="error"
+        E=0
+        m=""
+        for attempt in 1 2 3; do
+            E=$(aligned_now 60)
+            if ! m=$(thanos_query_range "($q) or vector(-1)" "$start" "$E" 60); then
+                state="error"
+                break
+            fi
+            state=$(sentinel_state "$m")
+            [[ "$state" == "stale" && $attempt -lt 3 ]] || break
+            sleep 15
+        done
+        case "$state" in
+            ok)
+                log_success "  '$title': stopped $test_vm counted nowhere in the range (range query, like Perses)" ;;
+            error)
+                vsc_error "'$title': range query failed" ;;
+            empty)
+                vsc_error "'$title': the query path returned no data even for vector(-1) (token/RBAC?)" ;;
+            multi)
+                vsc_error "'$title': returned more than one series — the stat query shape changed" ;;
+            stale)
+                v=$(sentinel_last_value "$m")
+                if [[ "${VSC_PINNED[i]:-false}" == "true" ]]; then
+                    # Diagnose without @ end(): does the hub still count the VM as running at E?
+                    diag=""
+                    if m=$(thanos_query_range "($running_q) or vector(-1)" "$E" "$E" 60); then
+                        diag=$(sentinel_state "$m")
+                    fi
+                    case "$diag" in
+                        ok)    vsc_error "'$title' still shows $v for stopped $test_vm although pinned — @ end() not honored on the query path" ;;
+                        stale) vsc_error "'$title' still shows $v for stopped $test_vm — the hub still reports it running at the range end (lag)" ;;
+                        *)     vsc_error "'$title' still shows $v for stopped $test_vm (diagnosis query: ${diag:-failed})" ;;
+                    esac
+                else
+                    vsc_error "'$title' still shows $v for stopped $test_vm — the Perses stat panel keeps counting it (MCOA #620/#621/#623 missing?)"
+                fi ;;
+            *)
+                vsc_error "'$title': unexpected result '$state'" ;;
+        esac
+
+        # 7c: control. The pre-fix query must still show the stale value over the same range.
+        [[ "${VSC_PINNED[i]:-false}" == "true" ]] || continue
+        old_q=${q//" @ end()"/}
+        v=""
+        for attempt in 1 2 3; do
+            E=$(aligned_now 60)
+            if m=$(thanos_query_range "$old_q" "$start" "$E" 60); then
+                v=$(range_last "$m")
+                if [[ -n "$v" ]] && awk "BEGIN {exit !($v > 0)}"; then
+                    break
+                fi
+            fi
+            v=""
+            [[ $attempt -lt 3 ]] && sleep 15
+        done
+        if [[ -n "$v" ]]; then
+            log_success "  control: the pre-fix query still shows a stale $v for $test_vm — this check would catch a regression"
+        else
+            vsc_error "control: the pre-fix query shows no data for stopped $test_vm — the range misses its running period, so the check above proves nothing"
+        fi
+    done
+    return 0
+}
+
+# =============================================================================
+# Phase 21b: Stopped VM Exclusion (ACM-41141 regression test) + Perses stat check
 # Stops a VM and verifies it is excluded from both stat and table queries.
-# Validates that running VM filter works end-to-end.
+# Validates that running VM filter works end-to-end. In MCOA mode it also checks
+# the deployed Perses stat panels the way Perses evaluates them (see helpers above).
 # =============================================================================
 
 phase_21b() {
@@ -4273,6 +6378,11 @@ phase_21b() {
         return 1
     fi
 
+    # fedora-vm-2 is the only fixture this phase may stop. It idles (~0.75 GiB used of a 4 GiB guest,
+    # near-zero CPU on 2 vCPUs), so it sits in BOTH overestimation panels: CPU until its 1-day max
+    # usage passes ~0.909 cores, memory until it passes ~2.73 GiB. Do not add load to fedora-vm-2.
+    # fedora-vm-1 and the underestimation fixtures start their load from cloud-init runcmd, which may
+    # not run again after a restart, so stopping them could silently break phases 21/21a.
     # Not declared local — must be visible to restart_test_vm trap handler
     test_vm="fedora-vm-2"
     if ! $KUBE_CLI --context="$VM_SPOKE_CONTEXT" get vm "$test_vm" -n "$RS_VM_WORKLOAD_NS" &>/dev/null 2>&1; then
@@ -4281,8 +6391,19 @@ phase_21b() {
     fi
 
     if ! vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" "$test_vm"; then
-        PHASE_FAIL_REASON="VM $test_vm is not running — cannot test stop/exclusion cycle"
-        return 1
+        # Still starting after a restart (e.g. by e2e_on_exit at the end of an interrupted run)?
+        local want_running
+        want_running=$($KUBE_CLI --context="$VM_SPOKE_CONTEXT" --request-timeout=10s get vm "$test_vm" \
+            -n "$RS_VM_WORKLOAD_NS" -o jsonpath='{.spec.running}' 2>/dev/null || echo "")
+        if [[ "$want_running" == "true" ]]; then
+            log_substep "Waiting for $test_vm to finish starting"
+            wait_until "$TIMEOUT_VM_BOOT" 10 "$test_vm running" \
+                vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" "$test_vm" || true
+        fi
+        if ! vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" "$test_vm"; then
+            PHASE_FAIL_REASON="VM $test_vm is not running — cannot test stop/exclusion cycle"
+            return 1
+        fi
     fi
 
     if [[ -z "${THANOS_URL:-}" ]]; then
@@ -4295,6 +6416,64 @@ phase_21b() {
     THANOS_TOKEN=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
 
     local errors=0
+    local cluster="$VM_SPOKE_CONTEXT"
+    local profile="Max OverAll"
+    local namespace="$RS_VM_WORKLOAD_NS"
+    local days="1d"
+    local stop_ts=0 hub_clear_ts=0 E m i
+    vm_stat_check_reset
+
+    # Step C: the query path must return data at all. rbac-query-proxy answers some auth failures
+    # with "success" and no data, which would let every "excluded" check below pass vacuously.
+    log_substep "Checking that the hub Thanos query path returns data"
+    if ! e2e_sync_clock; then
+        PHASE_FAIL_REASON="Thanos query path returns no data (token/RBAC?): vector(time()) came back empty"
+        return 1
+    fi
+    E=$(aligned_now 60)
+    if ! m=$(thanos_query_range 'vector(1)' $((E - 60)) "$E" 60) || \
+            [[ "$(jq 'length' <<< "$m" 2>/dev/null)" != "1" ]]; then
+        PHASE_FAIL_REASON="Thanos query path returns no data (token/RBAC?): range query of vector(1) came back empty"
+        return 1
+    fi
+    log_success "  Query path returns data (hub clock offset ${E2E_CLOCK_OFFSET}s)"
+
+    # Step 0: Perses stat panels on the deployed dashboard (MCOA mode; static + 1-week path checks)
+    vm_stat_check_prepare "${CURRENT_MODE:-$(get_current_mode)}" "$test_vm" "$cluster" "$profile" "$namespace" "$days"
+
+    # Step P: wait until the hub counts the VM as running before stopping it. A VM restarted by an
+    # earlier run reaches the hub only with the next push (every 300 s); stopping it before that
+    # would let the exclusion checks below pass without proving anything.
+    log_substep "Waiting for hub Thanos to count $test_vm as running (up to ${TIMEOUT_HUB_METRIC_PROPAGATION}s)"
+    local running_q="max by (name, namespace) (kubevirt_vm_running_status_last_transition_timestamp_seconds{cluster=\"$cluster\", namespace=\"$namespace\", name=\"$test_vm\"} > 0) > 0"
+    local running_seen=false extra_polls=0 waited=0
+    while [[ $waited -le $TIMEOUT_HUB_METRIC_PROPAGATION ]]; do
+        if [[ "$running_seen" != "true" ]]; then
+            E=$(aligned_now 60)
+            if m=$(thanos_query_range "$running_q" $((E - 60)) "$E" 60) && [[ -n "$(range_last "$m")" ]]; then
+                running_seen=true
+                log_success "  Hub Thanos counts $test_vm as running"
+            fi
+        fi
+        if [[ "$running_seen" == "true" ]]; then
+            [[ "$VSC_ON" == "true" ]] || break
+            vm_stat_check_baseline && break
+            # The baseline uses the same running filter plus 1-day rules, so it follows within a poll or two.
+            ((extra_polls++)) || true
+            [[ $extra_polls -gt 2 ]] && break
+        fi
+        sleep 30
+        waited=$((waited + 30))
+    done
+    if [[ "$running_seen" != "true" ]]; then
+        PHASE_FAIL_REASON="hub does not count running $test_vm after ${TIMEOUT_HUB_METRIC_PROPAGATION}s (restarted recently? metrics missing? token/RBAC?)$(vsc_fail_suffix)"
+        return 1
+    fi
+    for i in 0 1; do
+        if [[ -n "${VSC_QUERIES[i]:-}" && "${VSC_READY[i]:-false}" != "true" ]]; then
+            vsc_error "hub does not count running $test_vm in '${VSC_TITLES[i]}' (fixture/metrics issue) — skipping it after the stop"
+        fi
+    done
 
     # Cleanup trap: always restart the VM on exit from this function
     # Not declared local — nested functions called via trap RETURN don't inherit locals
@@ -4304,20 +6483,33 @@ phase_21b() {
         if [[ "$vm_stopped" == "true" ]]; then
             vm_stopped=false  # prevent double-execution on any stray RETURN
             log_substep "Cleanup: restarting $test_vm"
-            $KUBE_CLI --context="$VM_SPOKE_CONTEXT" patch vm "$test_vm" -n "$RS_VM_WORKLOAD_NS" \
-                --type=merge -p '{"spec":{"running":true}}' &>/dev/null || true
-            wait_until "$TIMEOUT_VM_BOOT" 10 "$test_vm running" \
-                vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" "$test_vm" || \
+            # E2E_STOPPED_VM stays set until the restart is confirmed, so e2e_on_exit retries a failed one.
+            if $KUBE_CLI --context="$VM_SPOKE_CONTEXT" --request-timeout=10s patch vm "$test_vm" \
+                    -n "$RS_VM_WORKLOAD_NS" --type=merge -p '{"spec":{"running":true}}' &>/dev/null; then
+                E2E_STOPPED_VM=""
+            fi
+            if wait_until "$TIMEOUT_VM_BOOT" 10 "$test_vm running" \
+                    vm_is_running "$VM_SPOKE_CONTEXT" "$RS_VM_WORKLOAD_NS" "$test_vm"; then
+                E2E_STOPPED_VM=""
+            else
                 log_warn "  $test_vm did not reach Running in ${TIMEOUT_VM_BOOT}s"
+            fi
         fi
     }
     trap restart_test_vm RETURN
 
-    # Step 1: Stop the VM
+    # Step 1: Stop the VM. Arm both restarts first: a patch can apply on the server even when the
+    # client reports an error, and an interrupt can land right after it.
     log_substep "Stopping VM $test_vm"
-    $KUBE_CLI --context="$VM_SPOKE_CONTEXT" patch vm "$test_vm" -n "$RS_VM_WORKLOAD_NS" \
-        --type=merge -p '{"spec":{"running":false}}' &>/dev/null
     vm_stopped=true
+    E2E_STOPPED_VM="$VM_SPOKE_CONTEXT|$RS_VM_WORKLOAD_NS|$test_vm"
+    stop_ts=$(e2e_now)
+    local patch_err
+    if ! patch_err=$($KUBE_CLI --context="$VM_SPOKE_CONTEXT" --request-timeout=10s patch vm "$test_vm" \
+            -n "$RS_VM_WORKLOAD_NS" --type=merge -p '{"spec":{"running":false}}' 2>&1 >/dev/null); then
+        PHASE_FAIL_REASON="could not stop $test_vm: ${patch_err:0:300}$(vsc_fail_suffix)"
+        return 1
+    fi
 
     # Step 2: Wait for VM to leave Running state
     local elapsed=0
@@ -4372,6 +6564,7 @@ phase_21b() {
         val=$(thanos_query_promql "max by (name, namespace) (kubevirt_vm_running_status_last_transition_timestamp_seconds{cluster=\"$VM_SPOKE_CONTEXT\", namespace=\"$RS_VM_WORKLOAD_NS\", name=\"$test_vm\"} > 0) > 0")
         if [[ -z "$val" ]]; then
             hub_cleared=true
+            hub_clear_ts=$(e2e_now)
             break
         fi
         ((attempt++)) || true
@@ -4385,10 +6578,6 @@ phase_21b() {
 
     # Step 5: Exclusion check — stopped VM should not appear in overestimation table
     log_substep "Exclusion check: verifying $test_vm is absent from memory overestimation query"
-    local cluster="$VM_SPOKE_CONTEXT"
-    local profile="Max OverAll"
-    local namespace="$RS_VM_WORKLOAD_NS"
-    local days="1d"
 
     local excl_query
     excl_query=$(subst_dashboard_vars \
@@ -4437,12 +6626,23 @@ phase_21b() {
             ((errors++)) || true
     done
 
+    # Step 7: Perses stat panels with the VM stopped (range queries, like Perses)
+    vm_stat_check_after_stop "$test_vm" "$cluster" "$namespace" "$stop_ts" "$hub_clear_ts"
+
     stop_thanos_port_forward
 
+    local reason=""
     if [[ $errors -gt 0 ]]; then
-        PHASE_FAIL_REASON="$errors check(s) failed with stopped VM"
+        reason="$errors ACM-41141 check(s) failed with $test_vm stopped"
+    fi
+    if [[ $VSC_ERRORS -gt 0 ]]; then
+        reason="${reason:+$reason; }$VSC_ERRORS Perses stat-panel check(s) failed (MCOA #620/#621/#623)"
+    fi
+    if [[ -n "$reason" ]]; then
+        PHASE_FAIL_REASON="$reason"
         return 1
     fi
+    PHASE_PASS_NOTE="$VSC_NOTE"
     return 0
 }
 
@@ -4595,6 +6795,14 @@ print_summary() {
 # Main
 # =============================================================================
 
+# Parse the options, detect the release and default phase list, run the
+# optional build or image-override pre-phase, then every selected phase in
+# order, and print the summary. The EXIT trap (e2e_on_exit) restores what the
+# phases captured.
+# Args: the script arguments.
+# Returns: 0 when no phase failed; 1 otherwise (exits 1 if a pre-phase fails).
+# Globals: installs INT and TERM traps so every phase's EXIT cleanup runs as
+#   exit 130 or 143. e2e_on_exit already documents that path.
 main() {
     parse_args "$@"
 
@@ -4602,6 +6810,9 @@ main() {
 
     init_acm_tools
     init_hub_context
+    trap e2e_on_exit EXIT   # superset of init_hub_context's trap (also restarts a VM 21b left stopped)
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     detect_release
     apply_release_phase_defaults
 
@@ -4650,7 +6861,11 @@ main() {
     run_phase "9d"  "Re-enable all RS features (MCOA)" phase_9d
     run_phase "9e"  "NamespaceBinding change (MCOA)"  phase_9e
     run_phase "9f"  "Workload/pod toggle (MCOA)"      phase_9f
-    run_phase "10"  "ConfigMap propagation (MCOA)"    phase_10
+    run_phase "10a" "ConfigMap propagation (MCOA)"    phase_10a
+    run_phase "10b" "Evaluation interval propagation (MCOA)" phase_10b
+    run_phase "10c" "Evaluation interval validation/write-back (MCOA)" phase_10c
+    run_phase "10d" "Evaluation interval defaults/no-backfill (MCOA)" phase_10d
+    run_phase "10p" "Percentile profiles (MCOA)"      phase_10p
     run_phase "11"  "MCOA -> MCO switch"              phase_11
     run_phase "12"  "Version mismatch"                phase_12
 
@@ -4664,7 +6879,7 @@ main() {
     run_phase "20p" "Pod metrics validation"          phase_20p
     run_phase "21"  "VM metrics validation"           phase_21
     run_phase "21a" "VM dashboard query consistency"  phase_21a
-    run_phase "21b" "Stopped VM exclusion"            phase_21b
+    run_phase "21b" "Stopped VM exclusion + Perses stat check" phase_21b
     run_phase "22"  "Data-plane cleanup"              phase_22
 
     # Group 4: Destructive tests (last — MCO deletion/reinstall)

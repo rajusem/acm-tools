@@ -13,8 +13,18 @@ export MCOA_IMAGE_NAME="${MCOA_IMAGE_NAME:-multicluster-observability-addon}"
 
 # --- Cluster Contexts ---
 export HUB_CONTEXT="${HUB_CONTEXT:-hub}"
+
+# Hub that owns the SNO ClusterDeployments sno-virt operates on. Every cluster
+# it manages is claimed from a pool here, so this is the default rather than the
+# generic HUB_CONTEXT, which points at whatever hub the other tools target.
+# Accepts an API server URL or a kubeconfig context name.
+export SNO_VIRT_HUB="${SNO_VIRT_HUB:-https://api.collective.aws.red-chesterfield.com:6443}"
 export NAMESPACE_SPOKE_CONTEXT="${NAMESPACE_SPOKE_CONTEXT:-namespace-spoke}"
 export VM_SPOKE_CONTEXT="${VM_SPOKE_CONTEXT:-vm-spoke}"
+
+# --- Hive ClusterPools ---
+export CLUSTERPOOL_SERVER="${CLUSTERPOOL_SERVER:-https://api.collective.aws.red-chesterfield.com:6443}"
+export CLUSTERPOOL_NAMESPACE="${CLUSTERPOOL_NAMESPACE:-obs-int-analytics}"
 
 # --- Source Repos (relative to acm-tools root, or absolute) ---
 _ACM_TOOLS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,6 +53,24 @@ export TIMEOUT_MW_STUCK="${TIMEOUT_MW_STUCK:-120}"
 # --- E2E Test Timeouts ---
 export TIMEOUT_E2E_RECONCILE="${TIMEOUT_E2E_RECONCILE:-90}"
 export TIMEOUT_E2E_MODE_SWITCH="${TIMEOUT_E2E_MODE_SWITCH:-60}"
+export TIMEOUT_RS_INTERVAL_PROPAGATION="${TIMEOUT_RS_INTERVAL_PROPAGATION:-180}"
+
+# --- Right-sizing evaluation intervals (MCOA, ACM 5.1+) ---
+# Defaults and inclusive bounds of the MCOA contract, shared by rs-e2e, rs-status
+# and rs-collect-must-gather. The *_TEST values are what phase 10b writes.
+export RS_EVAL_INTERVAL_DEFAULT="${RS_EVAL_INTERVAL_DEFAULT:-5m}"
+export RS_EVAL_INTERVAL_MIN="${RS_EVAL_INTERVAL_MIN:-5m}"
+export RS_EVAL_INTERVAL_MAX="${RS_EVAL_INTERVAL_MAX:-1h}"
+export RS_EVAL_INTERVAL_1D_DEFAULT="${RS_EVAL_INTERVAL_1D_DEFAULT:-15m}"
+export RS_EVAL_INTERVAL_1D_MIN="${RS_EVAL_INTERVAL_1D_MIN:-15m}"
+export RS_EVAL_INTERVAL_1D_MAX="${RS_EVAL_INTERVAL_1D_MAX:-6h}"
+export RS_EVAL_INTERVAL_TEST="${RS_EVAL_INTERVAL_TEST:-10m}"
+export RS_EVAL_INTERVAL_1D_TEST="${RS_EVAL_INTERVAL_1D_TEST:-30m}"
+
+# --- Percentile profile E2E (JSON arrays; CPU and memory are independent) ---
+export RS_PROFILE_CPU_TEST="${RS_PROFILE_CPU_TEST:-[\"P90\",\"P95\"]}"
+export RS_PROFILE_MEMORY_TEST="${RS_PROFILE_MEMORY_TEST:-[\"Max OverAll\",\"P99\"]}"
+export TIMEOUT_RS_PROFILE_PROPAGATION="${TIMEOUT_RS_PROFILE_PROPAGATION:-180}"
 
 # --- Data-plane Workloads ---
 export RS_NS_WORKLOAD_NS="${RS_NS_WORKLOAD_NS:-offline-workload}"

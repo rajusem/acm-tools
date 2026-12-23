@@ -210,6 +210,137 @@ GLOBAL_SET_NAMESPACE="open-cluster-management-global-set"
 RS_ANNOTATION="observability.open-cluster-management.io/right-sizing-capable"
 ANALYTICS_NAMESPACE="observability-analytics"
 
+# Workload and pod right-sizing. Present on MCO CRDs from ACM 5.1 and main.
+# Absent on ACM 2.16, 2.17, and 5.0. MCOA owns the ConfigMaps and
+# PrometheusRules (no Policy resources).
+RS_WORKLOAD_CONFIGMAP="rs-workload-config"
+RS_POD_CONFIGMAP="rs-pod-config"
+RS_WORKLOAD_PROMETHEUSRULE="acm-rs-workload-prometheus-rules"
+RS_POD_PROMETHEUSRULE="acm-rs-pod-prometheus-rules"
+RS_WORKLOAD_DASHBOARDS=(acm-rs-workload-overview acm-rs-workload-detail)
+RS_POD_DASHBOARDS=(acm-rs-pod-overview acm-rs-pod-detail)
+
+# rs_expected_dashboards ns virt workload pod
+# namespace=1, virtualization=3, workload=2, pod=2. GPU is not included.
+rs_expected_dashboards() {
+    local n=0
+    [[ "${1:-}" == "true" ]] && n=$((n + 1))
+    [[ "${2:-}" == "true" ]] && n=$((n + 3))
+    [[ "${3:-}" == "true" ]] && n=$((n + 2))
+    [[ "${4:-}" == "true" ]] && n=$((n + 2))
+    echo "$n"
+}
+
+# rs_expected_dashboards_present succeeds when every dashboard required by the
+# enabled features exists. Extra leftover dashboards do not make the check pass.
+rs_expected_dashboards_present() {
+    local ns="$1" virt="$2" wl="$3" pod="$4" db
+    local -a names=()
+    [[ "$ns" == "true" ]] && names+=("acm-rs-namespace-overview")
+    if [[ "$virt" == "true" ]]; then
+        names+=("acm-rightsizing-openshift-virtualization" "acm-rightsizing-vm-overestimation" "acm-rightsizing-vm-underestimation")
+    fi
+    [[ "$wl" == "true" ]] && names+=("acm-rs-workload-overview" "acm-rs-workload-detail")
+    [[ "$pod" == "true" ]] && names+=("acm-rs-pod-overview" "acm-rs-pod-detail")
+    for db in "${names[@]}"; do
+        $KUBE_CLI get persesdashboard "$db" -n "$ANALYTICS_NAMESPACE" --request-timeout=10s >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+# count_managed_rs_dashboards prints how many namespace, virtualization,
+# workload, and pod Perses dashboards exist. The GPU dashboard is omitted
+# because enable/disable does not manage it, and it must not fill the count.
+count_managed_rs_dashboards() {
+    local lines filtered
+    lines=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null \
+        | grep -E 'acm-rs|acm-rightsizing' || true)
+    [[ -z "${lines//[[:space:]]/}" ]] && { echo 0; return 0; }
+    filtered=$(printf '%s\n' "$lines" | grep -v 'acm-rs-gpu' || true)
+    [[ -z "${filtered//[[:space:]]/}" ]] && { echo 0; return 0; }
+    printf '%s\n' "$filtered" | wc -l | tr -d ' '
+}
+
+# workload_pod_rs_supported — whether the hub MCO CRD has workload right-sizing.
+# A missing field is cached for this process. API and connection errors are not,
+# so a blip cannot hide the feature for the rest of the run.
+# Returns: 0 the field exists; 1 the CRD does not have it; 2 the CRD could not
+#   be read. Callers that change cluster state must stop on 2.
+workload_pod_rs_supported() {
+    case "${_WORKLOAD_POD_RS_SUPPORTED:-}" in
+        yes) return 0 ;;
+        no)  return 1 ;;
+    esac
+    local out rc=0
+    out=$($KUBE_CLI explain mco.spec.capabilities.platform.analytics.workloadRightSizingRecommendation \
+            --request-timeout=10s 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        _WORKLOAD_POD_RS_SUPPORTED=yes
+        return 0
+    fi
+    if [[ "$out" == *"does not exist"* || "$out" == *"not found"* || "$out" == *"doesn't have a resource type"* || "$out" == *"could not find the requested resource"* ]]; then
+        _WORKLOAD_POD_RS_SUPPORTED=no
+        return 1
+    fi
+    if [[ "${_WORKLOAD_POD_RS_EXPLAIN_WARNED:-}" != "yes" ]]; then
+        _WORKLOAD_POD_RS_EXPLAIN_WARNED=yes
+        log_warn "Could not read the MCO CRD for workload right-sizing" >&2
+    fi
+    return 2
+}
+
+# require_workload_pod_rs_decision stops a mutating caller when the CRD read failed.
+# Returns: 0 supported; 1 unsupported; 2 unknown (already logged).
+require_workload_pod_rs_decision() {
+    local rc=0
+    workload_pod_rs_supported || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+    fi
+    return "$rc"
+}
+
+# patch_mco_analytics_flags namespace=true virtualization=false [workload=true] [pod=false]
+# Only the keys passed are written. Workload and pod are rejected when the CRD lacks them.
+patch_mco_analytics_flags() {
+    local parts=() arg key val
+    for arg in "$@"; do
+        key="${arg%%=*}"
+        val="${arg#*=}"
+        [[ "$val" == "true" || "$val" == "false" ]] || {
+            log_error "Right-sizing flag $key must be true or false (got '$val')"
+            return 1
+        }
+        case "$key" in
+            namespace)      parts+=("\"namespaceRightSizingRecommendation\":{\"enabled\":${val}}") ;;
+            virtualization) parts+=("\"virtualizationRightSizingRecommendation\":{\"enabled\":${val}}") ;;
+            workload|pod)
+                local support_rc=0
+                workload_pod_rs_supported || support_rc=$?
+                if [[ $support_rc -eq 2 ]]; then
+                    log_error "Could not tell whether this MCO CRD has ${key} right-sizing"
+                    return 1
+                fi
+                if [[ $support_rc -ne 0 ]]; then
+                    log_error "This MCO CRD does not have ${key} right-sizing"
+                    return 1
+                fi
+                if [[ "$key" == "workload" ]]; then
+                    parts+=("\"workloadRightSizingRecommendation\":{\"enabled\":${val}}")
+                else
+                    parts+=("\"podRightSizingRecommendation\":{\"enabled\":${val}}")
+                fi
+                ;;
+            *) log_error "Unknown right-sizing flag: $key"; return 1 ;;
+        esac
+    done
+    [[ ${#parts[@]} -gt 0 ]] || { log_error "patch_mco_analytics_flags: no flags"; return 1; }
+    local joined
+    joined=$(IFS=,; echo "${parts[*]}")
+    kube_retry $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p \
+        "{\"spec\":{\"capabilities\":{\"platform\":{\"analytics\":{${joined}}}}}}"
+}
+
 # detect_acm_namespace — finds the MCH namespace dynamically.
 # Users can install MCH in any namespace (e.g., "ocm" instead of "open-cluster-management").
 # Must be called after switch_context to hub (so it queries the hub, not whatever was active).

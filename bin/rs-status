@@ -72,16 +72,18 @@ status_load_manifestworks() {
     for mc in $mc_list; do
         mws_json=$($KUBE_CLI get manifestwork -n "$mc" -o json --request-timeout=10s 2>/dev/null || echo "")
         jq -e . >/dev/null 2>&1 <<< "$mws_json" || continue
-        # Rolling groups end in -5m.rule; daily groups end in -1d.rule or
-        # -1d.rules (acm-right-sizing-namespace-1d.rules).
+        # Rolling groups end in -5m.rule or -5m.rules; daily groups end in
+        # -1d.rule or -1d.rules.
         values=$(jq -r --arg pattern "$MCOA_MW_PATTERN" '
             .items[]? | select(.metadata.name | test($pattern)) |
             .spec.workload.manifests[]? | select(.kind == "PrometheusRule") |
             .metadata.name as $rule | .spec.groups[]? | select(.interval | type == "string") |
             (if $rule == "acm-rs-namespace-prometheus-rules" then "namespace"
              elif $rule == "acm-rs-virt-prometheus-rules" then "virtualization"
+             elif $rule == "acm-rs-workload-prometheus-rules" then "workload"
+             elif $rule == "acm-rs-pod-prometheus-rules" then "pod"
              else empty end) as $owner |
-            (if (.name | test("-5m\\.rule$")) then "rolling"
+            (if (.name | test("-5m\\.rules?$")) then "rolling"
              elif (.name | test("-1d\\.rules?$")) then "daily"
              else empty end) as $kind |
             [$owner + "_" + $kind, .interval] | @tsv
@@ -125,6 +127,10 @@ status_rendered_interval() {
         rs-namespace-config:daily) slot="namespace_daily" ;;
         rs-virt-config:rolling) slot="virtualization_rolling" ;;
         rs-virt-config:daily) slot="virtualization_daily" ;;
+        rs-workload-config:rolling) slot="workload_rolling" ;;
+        rs-workload-config:daily) slot="workload_daily" ;;
+        rs-pod-config:rolling) slot="pod_rolling" ;;
+        rs-pod-config:daily) slot="pod_daily" ;;
         *) return 1 ;;
     esac
     status_load_manifestworks
@@ -335,17 +341,27 @@ show_status() {
     # ── MCO CR ──
     echo ""
     echo -e "${BOLD}  MCO CR (spec.capabilities.platform.analytics):${NC}"
-    local ns_enabled virt_enabled
+    local ns_enabled virt_enabled wl_enabled pod_enabled
     ns_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
     virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
+    wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+        -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
+    pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+        -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
 
-    local ns_icon="$RED" virt_icon="$RED"
+    local ns_icon="$RED" virt_icon="$RED" wl_icon="$RED" pod_icon="$RED"
     [[ "$ns_enabled" == "true" ]] && ns_icon="$GREEN"
     [[ "$virt_enabled" == "true" ]] && virt_icon="$GREEN"
+    [[ "$wl_enabled" == "true" ]] && wl_icon="$GREEN"
+    [[ "$pod_enabled" == "true" ]] && pod_icon="$GREEN"
     echo -e "    ${ns_icon}Namespace:       $ns_enabled${NC}"
     echo -e "    ${virt_icon}Virtualization:  $virt_enabled${NC}"
+    if workload_pod_rs_supported || [[ "$wl_enabled" == "true" || "$wl_enabled" == "false" || "$pod_enabled" == "true" || "$pod_enabled" == "false" ]]; then
+        echo -e "    ${wl_icon}Workload:        ${wl_enabled:-unset}${NC}"
+        echo -e "    ${pod_icon}Pod:             ${pod_enabled:-unset}${NC}"
+    fi
 
     local ns_binding virt_binding
     ns_binding=$($KUBE_CLI get mco "$MCO_NAME" \
@@ -363,17 +379,27 @@ show_status() {
         adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" \
             -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
 
-        local ns_adc virt_adc
+        local ns_adc virt_adc wl_adc pod_adc
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null)
         virt_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformVirtualizationRightSizing") | .value' 2>/dev/null)
+        wl_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' 2>/dev/null)
+        pod_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformPodRightSizing") | .value' 2>/dev/null)
 
-        local ns_adc_icon="$YELLOW" virt_adc_icon="$YELLOW"
+        local ns_adc_icon="$YELLOW" virt_adc_icon="$YELLOW" wl_adc_icon="$YELLOW" pod_adc_icon="$YELLOW"
         [[ "$ns_adc" == "enabled" ]] && ns_adc_icon="$GREEN"
         [[ "$ns_adc" == "disabled" ]] && ns_adc_icon="$RED"
         [[ "$virt_adc" == "enabled" ]] && virt_adc_icon="$GREEN"
         [[ "$virt_adc" == "disabled" ]] && virt_adc_icon="$RED"
+        [[ "$wl_adc" == "enabled" ]] && wl_adc_icon="$GREEN"
+        [[ "$wl_adc" == "disabled" ]] && wl_adc_icon="$RED"
+        [[ "$pod_adc" == "enabled" ]] && pod_adc_icon="$GREEN"
+        [[ "$pod_adc" == "disabled" ]] && pod_adc_icon="$RED"
         echo -e "    ${ns_adc_icon}platformNamespaceRightSizing:      ${ns_adc:-not set (auto-enables)}${NC}"
         echo -e "    ${virt_adc_icon}platformVirtualizationRightSizing: ${virt_adc:-not set (auto-enables)}${NC}"
+        if workload_pod_rs_supported || [[ -n "$wl_adc" || -n "$pod_adc" ]]; then
+            echo -e "    ${wl_adc_icon}platformWorkloadRightSizing:       ${wl_adc:-not set}${NC}"
+            echo -e "    ${pod_adc_icon}platformPodRightSizing:            ${pod_adc:-not set}${NC}"
+        fi
     else
         echo -e "${BOLD}  AddOnDeploymentConfig:${NC} ${BLUE}N/A (MCO mode)${NC}"
     fi
@@ -386,7 +412,10 @@ show_status() {
     if [[ "$mcoa_active" == true ]]; then
         profile_reports=$(status_profile_reports)
     fi
-    for cm in rs-namespace-config rs-virt-config; do
+    for cm in rs-namespace-config rs-virt-config rs-workload-config rs-pod-config; do
+        if [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]] && [[ "$mcoa_active" != true ]]; then
+            continue
+        fi
         if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
             echo -e "    ${GREEN}$cm: exists${NC}"
             if [[ "$mcoa_active" == true ]]; then
@@ -420,6 +449,8 @@ show_status() {
                     echo -e "      ${YELLOW}warning: evaluationInterval is coarser than evaluationInterval1d${NC}"
                 fi
             fi
+        elif [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]]; then
+            continue
         else
             echo -e "    ${RED}$cm: not found${NC}"
         fi
@@ -430,8 +461,7 @@ show_status() {
         for cm in rs-workload-config rs-pod-config; do
             feature_state=$(rs_profile_feature_state "$mco_json" "$cm")
             if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
-                echo -e "    ${GREEN}$cm: exists${NC}"
-                status_print_profiles "$cm" "$profile_reports"
+                continue
             elif [[ "$feature_state" == "enabled" ]]; then
                 echo -e "    ${RED}$cm: not found${NC}"
             elif [[ "$feature_state" == "disabled" ]]; then
@@ -658,14 +688,21 @@ show_status() {
             echo -e "    ${RED}Perses pod: not found${NC}"
         fi
 
-        # Perses dashboards
-        local dashboard_count
-        dashboard_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
-        if [[ "$dashboard_count" -gt 0 ]]; then
-            echo -e "    ${GREEN}Perses dashboards: $dashboard_count${NC}"
-            $KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep "acm-rs\|acm-rightsizing" | awk -v g="$GREEN" -v nc="$NC" '{print "      - " g $1 nc}'
+        # Perses dashboards. GPU is listed, but it is not part of the expected count.
+        local dashboard_count expected_dashboards dash_color dash_lines
+        dashboard_count=$(count_managed_rs_dashboards)
+        expected_dashboards=$(rs_expected_dashboards "$ns_enabled" "$virt_enabled" "$wl_enabled" "$pod_enabled")
+        dash_lines=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -E 'acm-rs|acm-rightsizing' || true)
+        if [[ "$expected_dashboards" -eq 0 ]]; then
+            dash_color="$YELLOW"
+        elif rs_expected_dashboards_present "$ns_enabled" "$virt_enabled" "$wl_enabled" "$pod_enabled"; then
+            dash_color="$GREEN"
         else
-            echo -e "    ${RED}Perses dashboards: 0${NC}"
+            dash_color="$RED"
+        fi
+        echo -e "    ${dash_color}Perses dashboards: $dashboard_count (expected $expected_dashboards)${NC}"
+        if [[ -n "$dash_lines" ]]; then
+            printf '%s\n' "$dash_lines" | awk -v g="$GREEN" -v nc="$NC" '{print "      - " g $1 nc}'
         fi
 
         # UIPlugin
@@ -697,7 +734,7 @@ show_status() {
 # Globals: loads STATUS_RENDERED_INTERVALS (status_load_manifestworks).
 # Stdout: the JSON object. Reads the cluster only.
 show_status_json() {
-    local annotation="" ns_enabled virt_enabled ns_adc virt_adc ns_config_json virt_config_json
+    local annotation="" ns_enabled virt_enabled wl_enabled pod_enabled ns_adc virt_adc wl_adc pod_adc ns_config_json virt_config_json wl_config_json pod_config_json
 
     annotation=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}" 2>/dev/null || echo "")
@@ -705,6 +742,10 @@ show_status_json() {
         -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
     virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
+    wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+        -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
+    pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
+        -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
 
     local mcoa_active=false
     if   release_is_5x;                               then mcoa_active=true
@@ -725,22 +766,32 @@ show_status_json() {
         vendor_overrides=$(jq -c '[.[] | select(.override != null or .trigger != null)]' <<< "$vendors")
     fi
 
-    ns_adc="null"; virt_adc="null"
+    ns_adc="null"; virt_adc="null"; wl_adc="null"; pod_adc="null"
     if [[ "$mcoa_active" == "true" ]]; then
         local adc_json
         adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null || echo "null")
         virt_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformVirtualizationRightSizing") | .value' 2>/dev/null || echo "null")
+        wl_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' 2>/dev/null || echo "null")
+        pod_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformPodRightSizing") | .value' 2>/dev/null || echo "null")
     fi
 
     ns_config_json="null"
     virt_config_json="null"
+    wl_config_json="null"
+    pod_config_json="null"
     status_load_manifestworks
     if resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
         ns_config_json=$(status_rs_config_json rs-namespace-config)
     fi
     if resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
         virt_config_json=$(status_rs_config_json rs-virt-config)
+    fi
+    if resource_exists configmap rs-workload-config "$OBS_NAMESPACE"; then
+        wl_config_json=$(status_rs_config_json rs-workload-config)
+    fi
+    if resource_exists configmap rs-pod-config "$OBS_NAMESPACE"; then
+        pod_config_json=$(status_rs_config_json rs-pod-config)
     fi
 
     jq -n \
@@ -749,10 +800,16 @@ show_status_json() {
         --arg annotation "$annotation" \
         --arg ns_enabled "$ns_enabled" \
         --arg virt_enabled "$virt_enabled" \
+        --arg wl_enabled "${wl_enabled:-null}" \
+        --arg pod_enabled "${pod_enabled:-null}" \
         --arg ns_adc "${ns_adc:-null}" \
         --arg virt_adc "${virt_adc:-null}" \
+        --arg wl_adc "${wl_adc:-null}" \
+        --arg pod_adc "${pod_adc:-null}" \
         --argjson ns_config "$ns_config_json" \
         --argjson virt_config "$virt_config_json" \
+        --argjson wl_config "$wl_config_json" \
+        --argjson pod_config "$pod_config_json" \
         --argjson profiles "$profile_reports" \
         --argjson vendor_overrides "$vendor_overrides" \
         '{
@@ -761,15 +818,21 @@ show_status_json() {
             annotation: $annotation,
             mco_cr: {
                 namespace_enabled: ($ns_enabled == "true"),
-                virtualization_enabled: ($virt_enabled == "true")
+                virtualization_enabled: ($virt_enabled == "true"),
+                workload_enabled: (if $wl_enabled == "true" then true elif $wl_enabled == "false" then false else null end),
+                pod_enabled: (if $pod_enabled == "true" then true elif $pod_enabled == "false" then false else null end)
             },
             adc: {
-                namespace: (if $ns_adc == "null" then null else $ns_adc end),
-                virtualization: (if $virt_adc == "null" then null else $virt_adc end)
+                namespace: (if $ns_adc == "null" or $ns_adc == "" then null else $ns_adc end),
+                virtualization: (if $virt_adc == "null" or $virt_adc == "" then null else $virt_adc end),
+                workload: (if $wl_adc == "null" or $wl_adc == "" then null else $wl_adc end),
+                pod: (if $pod_adc == "null" or $pod_adc == "" then null else $pod_adc end)
             },
             rs_config: {
                 namespace: $ns_config,
-                virtualization: $virt_config
+                virtualization: $virt_config,
+                workload: $wl_config,
+                pod: $pod_config
             },
             profiles: $profiles,
             vendor_overrides: $vendor_overrides

@@ -327,7 +327,7 @@ class RsStatusTests(Base):
             self.run_tool(*args)
             calls = json.loads(self.state_path.read_text())["calls"]
             self.assertTrue(calls, args)
-            self.assertEqual([c for c in calls if not re.match(r"(--\S+ )*(get|config|cluster-info)\b", c)], [], args)
+            self.assertEqual([c for c in calls if not re.match(r"(--\S+ )*(get|config|cluster-info|explain)\b", c)], [], args)
 
     def test_release_flag_rejects_unknown(self):
         result = self.run_tool("bin/rs-status", "--release", "5.2")
@@ -426,11 +426,11 @@ class RsModeSwitchTests(Base):
 
 
 class ClusterDiagnoseTests(Base):
-    """cluster-diagnose's RS check, with recording stubs for its report functions."""
+    """The RS checks of cluster-diagnose, with recording stubs for its report functions."""
 
     def check(self, release="5.1", name="check_rs_resources", mco_ready=True):
         source = (ROOT / "bin/cluster-diagnose").read_text()
-        funcs = [re.search(rf"^{f}\(\) \{{\n.*?^\}}", source, re.M | re.S).group() for f in (name,)]
+        funcs = [re.search(rf"^{f}\(\) \{{\n.*?^\}}", source, re.M | re.S).group() for f in (name, "rs_enabled_configmaps")]
         script = ("\n".join(funcs) + '\nadd_issue() { echo "ISSUE $1 $2 FIX $3 NOTE ${4:-}"; }\nrecord_pass() { echo "PASS $1"; }\n'
                   f'record_skip() {{ echo "SKIP $1"; }}\nMCO_READY={str(mco_ready).lower()}\nRS_RELEASE=' + release + f'\n{name}\n')
         return self.out(script)
@@ -479,8 +479,81 @@ class ClusterDiagnoseTests(Base):
     def test_counts_the_rules_of_every_cluster(self):
         mcs = fleet()[:1] + [cluster("ocp-2", {"vendor": "OpenShift"})]
         self.write(state(mcs=mcs, mws={"ocp-spoke": [manifestwork("ocp-spoke", RS_RULES[:2])],
-                                       "ocp-2": [manifestwork("ocp-2", RS_RULES[:1])]}))
-        self.assertIn("PASS RS resources (MCOA mode): ConfigMaps present, 3 ManifestWork PrometheusRule(s)", self.check())
+                                       "ocp-2": [manifestwork("ocp-2", RS_RULES[:2])]}))
+        self.assertIn("PASS RS resources (MCOA mode): ConfigMaps present, 4 ManifestWork PrometheusRule(s)\n", self.check())
+
+    def test_every_enabled_feature_needs_its_rule(self):
+        """Some rules on a cluster must not hide the missing rule of another enabled feature."""
+        mcs = fleet()[:2] + [cluster("ocp-2", {"vendor": "OpenShift"})]
+        data = state(mcs=mcs, mws={"ocp-spoke": [manifestwork("ocp-spoke", RS_RULES)], "ocp-2": [manifestwork("ocp-2", RS_RULES[:3])]})
+        data["mco"]["spec"]["capabilities"]["platform"]["analytics"].update(
+            workloadRightSizingRecommendation={"enabled": True}, podRightSizingRecommendation={"enabled": True})
+        self.write(data)
+        out = self.check()
+        self.assertIn("ISSUE WARN RS resources (MCOA mode): 0 ConfigMap(s) missing, OpenShift clusters without "
+                      f"PrometheusRules: none, rules missing: ocp-2/{RS_RULES[3]} FIX", out)
+        self.assertNotIn("PASS", out)
+        # A feature that is off needs no rule.
+        data["mco"]["spec"]["capabilities"]["platform"]["analytics"]["podRightSizingRecommendation"]["enabled"] = False
+        self.write(data)
+        self.assertIn("PASS RS resources (MCOA mode): ConfigMaps present, 7 ManifestWork PrometheusRule(s)\n", self.check())
+
+    def test_a_cluster_left_out_by_the_placement_is_not_an_issue(self):
+        """MCOA applies the placement of each ConfigMap to its own rule only."""
+        placement = {"data": {"placementConfiguration": "spec:\n  predicates:\n  - requiredClusterSelector:\n"
+                                                        "      labelSelector:\n        matchLabels: {name: ocp-spoke}\n"}}
+        mcs = fleet()[:1] + [cluster("ocp-2", {"vendor": "OpenShift"})]
+        mws = {"ocp-spoke": [manifestwork("ocp-spoke", RS_RULES[:2])], "ocp-2": [manifestwork("ocp-2", RS_RULES[:1])]}
+        virt = {"get configmap rs-virt-config": json.dumps(placement)}
+        self.write(state(mcs=mcs, mws=mws, raw=virt))
+        out = self.check()
+        self.assertIn("PASS RS resources (MCOA mode): ConfigMaps present, 3 ManifestWork PrometheusRule(s); not compared "
+                      f"per cluster (their placementConfiguration selects clusters): {RS_RULES[1]}\n", out)
+        self.assertNotIn("ISSUE", out)
+        # The other feature is still compared.
+        self.write(state(mcs=mcs, mws=dict(mws, **{"ocp-2": [manifestwork("ocp-2", [])]}), raw=virt))
+        out = self.check()
+        self.assertIn("OpenShift clusters without PrometheusRules: ocp-2 FIX", out)
+        self.assertIn(f"NOTE not compared per cluster (their placementConfiguration selects clusters): {RS_RULES[1]}", out)
+
+    def test_unreadable_mco_is_not_disabled(self):
+        """A failed read of the MCO CR must not pass as "right-sizing is off"."""
+        self.write(state(raw={"get mco observability": {"error": "Error from server: synthetic failure"}}))
+        out = self.check()
+        self.assertIn("ISSUE WARN RS resources: could not read the MCO CR", out)
+        self.assertNotIn("PASS", out)
+        self.write(state(enabled=False, raw={"get mco observability": [TIMEOUT]}))   # a stalled read is tried again
+        self.assertIn("PASS RS: all features disabled", self.check())
+
+    def test_thanos_query_reaches_the_last_rule_run(self):
+        """The daily rules run every 15m: a plain instant query finds nothing between two runs."""
+        curl = self.path / "curl"
+        body = '{"status":"success","data":{"result":[%s]}}'
+        curl.write_text("#!/bin/sh\ncase \"$FAKE_THANOS $*\" in\n  down*) exit 7 ;;\n  denied*) echo Forbidden ;;\n"
+                        "  error*) echo '{\"status\":\"error\"}' ;;\n"
+                        "  empty* | *'query=count(acm_rs:'*) echo '" + body % "" + "' ;;\n"
+                        "  no-pod*acm_rs:pod:*) echo '" + body % "" + "' ;;\n"
+                        "  *) echo '" + body % '{"value":[0,"33"]}' + "' ;;\nesac\n")
+        curl.chmod(0o755)
+        route = {"get route rbac-query-proxy": "thanos.example.com", "whoami": "token"}
+        failed = "ISSUE WARN RS data in Thanos: the namespace query failed FIX Check rbac-query-proxy"
+        levels = "33 namespace series, 33 workload series, "
+        data = state(raw=route)
+        analytics = data["mco"]["spec"]["capabilities"]["platform"]["analytics"]
+        for features, answer, expected in (
+                (("workload", "pod"), "ok", f"PASS RS data in Thanos: {levels}33 pod series"),
+                (("workload", "pod"), "no-pod", f"ISSUE WARN RS data in Thanos: {levels}0 pod series"),
+                (("workload",), "no-pod", "PASS RS data in Thanos: 33 namespace series, 33 workload series"),
+                ((), "empty", "ISSUE WARN RS data in Thanos: 0 namespace series"),
+                ((), "down", failed), ((), "denied", failed), ((), "error", failed)):
+            for name in ("workload", "pod"):
+                analytics[name + "RightSizingRecommendation"] = {"enabled": name in features}
+            self.write(data)
+            self.env["FAKE_THANOS"] = answer
+            out = self.check(name="check_rs_thanos_data")
+            self.assertTrue(out.startswith(expected), (features, answer, out))
+        self.write(state(raw=route, enabled=False))
+        self.assertIn("SKIP RS data in Thanos: namespace, workload and pod right-sizing are off", self.check(name="check_rs_thanos_data"))
 
     def test_unreadable_manifestworks_are_not_zero_rules(self):
         """A failed read must not pass as "no OpenShift cluster" or hide behind another cluster's rules."""
@@ -508,7 +581,7 @@ class ClusterDiagnoseTests(Base):
         override = f"ISSUE WARN MCOA vendor override on ManagedCluster overridden: {OVERRIDE}=AKS {TRIGGER}=1766400000"
         self.write(state(enabled=False))
         out = self.check()
-        self.assertIn("PASS RS: both features disabled", out)
+        self.assertIn("PASS RS: all features disabled", out)
         self.assertIn(override, out)
         self.assertIn("oc --context=hub patch managedcluster overridden --type=merge", out)
         self.assertEqual(out.count("ISSUE"), 1, out)

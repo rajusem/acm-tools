@@ -28,13 +28,20 @@ usage() {
     echo "  mcoa      Switch to MCOA mode (ManifestWork-based)"
     echo "  mco       Switch to MCO mode (Policy-based)"
     echo "  status    Show current right-sizing mode and state"
-    echo "  enable    Enable right-sizing in MCO CR (both namespace + virtualization)"
+    echo "  enable    Enable right-sizing in MCO CR (namespace, virtualization, workload, pod)"
     echo "  disable   Disable right-sizing in MCO CR"
     echo ""
     echo "Options:"
-    echo "  --no-wait     Skip waiting for reconciliation"
-    echo "  --ns-only     Enable/disable namespace right-sizing only"
-    echo "  --virt-only   Enable/disable virtualization right-sizing only"
+    echo "  --no-wait         Skip waiting for reconciliation"
+    echo "  --ns-only         Change only namespace right-sizing"
+    echo "  --virt-only       Change only virtualization right-sizing"
+    echo "  --workload-only   Change only workload right-sizing"
+    echo "  --pod-only        Change only pod right-sizing"
+    echo "  --no-wait applies to mcoa and mco. enable and disable accept it and ignore it."
+    echo ""
+    echo "Workload and pod flags are written only when the MCO CRD has those fields."
+    echo "With no flag, enable turns namespace, virtualization, workload, and pod on."
+    echo "With no flag, disable turns those four off. GPU right-sizing is left unchanged."
 }
 
 get_current_mode() {
@@ -51,12 +58,27 @@ get_current_mode() {
 }
 
 get_rs_state() {
-    local ns_enabled virt_enabled
+    local ns_enabled virt_enabled wl_enabled pod_enabled
     ns_enabled=$(get_resource_field mco "$MCO_NAME" "" \
         '{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' || echo "")
     virt_enabled=$(get_resource_field mco "$MCO_NAME" "" \
         '{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' || echo "")
-    echo "${ns_enabled:-unset}:${virt_enabled:-unset}"
+    wl_enabled=$(get_resource_field mco "$MCO_NAME" "" \
+        '{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' || echo "")
+    pod_enabled=$(get_resource_field mco "$MCO_NAME" "" \
+        '{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' || echo "")
+    echo "${ns_enabled:-unset}|${virt_enabled:-unset}|${wl_enabled:-unset}|${pod_enabled:-unset}"
+}
+
+_log_rs_flag() {
+    local label="$1" state="$2"
+    if [[ "$state" == "true" ]]; then
+        log_success "  ${label}: enabled"
+    elif [[ "$state" == "false" ]]; then
+        log_info "  ${label}: disabled"
+    else
+        log_warn "  ${label}: ${state}"
+    fi
 }
 
 do_switch_mcoa() {
@@ -188,20 +210,17 @@ do_switch_mcoa() {
 
                 # Wait for Perses dashboards to be created
                 log_substep "Waiting for Perses dashboards"
-                local rs_state
-                rs_state=$(get_rs_state)
-                local ns_on="${rs_state%%:*}"
-                local virt_on="${rs_state##*:}"
-                local expected_dashboards=0
-                [[ "$ns_on" == "true" ]] && ((expected_dashboards += 1))
-                [[ "$virt_on" == "true" ]] && ((expected_dashboards += 3))
+                local ns_on virt_on wl_on pod_on
+                IFS='|' read -r ns_on virt_on wl_on pod_on <<< "$(get_rs_state)"
+                local expected_dashboards
+                expected_dashboards=$(rs_expected_dashboards "$ns_on" "$virt_on" "$wl_on" "$pod_on")
 
                 if [[ "$expected_dashboards" -gt 0 ]]; then
                     local dash_timeout=90
                     local dash_ready=false
                     for ((i=0; i<dash_timeout; i+=10)); do
                         local dash_count
-                        dash_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
+                        dash_count=$(count_managed_rs_dashboards)
                         if [[ "$dash_count" -ge "$expected_dashboards" ]]; then
                             dash_ready=true
                             break
@@ -315,50 +334,96 @@ do_switch_mco() {
     do_status
 }
 
+# apply_only_flag changes only the named feature.
+apply_only_flag() {
+    local only="$1" on="$2" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
+    fi
+    case "$only" in
+        ns)       patch_mco_analytics_flags "namespace=$on" ;;
+        virt)     patch_mco_analytics_flags "virtualization=$on" ;;
+        workload|pod)
+            if [[ $support_rc -ne 0 ]]; then
+                log_error "This MCO CRD does not have ${only} right-sizing"
+                exit 1
+            fi
+            patch_mco_analytics_flags "${only}=$on"
+            ;;
+    esac
+}
+
 do_enable() {
-    local ns_flag=true virt_flag=true
+    local only=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --ns-only)   virt_flag=false; shift ;;
-            --virt-only) ns_flag=false; shift ;;
+            --ns-only)       only="ns"; shift ;;
+            --virt-only)     only="virt"; shift ;;
+            --workload-only) only="workload"; shift ;;
+            --pod-only)      only="pod"; shift ;;
+            --no-wait)       shift ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
 
-    log_step "Enabling right-sizing (namespace=$ns_flag, virtualization=$virt_flag)"
-
-    $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p "{
-        \"spec\": {
-            \"capabilities\": {
-                \"platform\": {
-                    \"analytics\": {
-                        \"namespaceRightSizingRecommendation\": {\"enabled\": $ns_flag},
-                        \"virtualizationRightSizingRecommendation\": {\"enabled\": $virt_flag}
-                    }
-                }
-            }
-        }
-    }"
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
+    fi
+    if [[ -n "$only" ]]; then
+        log_step "Enabling right-sizing (${only} only)"
+        apply_only_flag "$only" true
+    elif [[ $support_rc -eq 0 ]]; then
+        log_step "Enabling right-sizing (namespace, virtualization, workload, pod)"
+        patch_mco_analytics_flags namespace=true virtualization=true workload=true pod=true
+    else
+        log_step "Enabling right-sizing (namespace, virtualization)"
+        patch_mco_analytics_flags namespace=true virtualization=true
+    fi
 
     log_success "Right-sizing enabled in MCO CR"
 }
 
 do_disable() {
-    log_step "Disabling right-sizing"
+    local only=""
 
-    $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p '{
-        "spec": {
-            "capabilities": {
-                "platform": {
-                    "analytics": {
-                        "namespaceRightSizingRecommendation": {"enabled": false},
-                        "virtualizationRightSizingRecommendation": {"enabled": false}
-                    }
-                }
-            }
-        }
-    }'
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ns-only)       only="ns"; shift ;;
+            --virt-only)     only="virt"; shift ;;
+            --workload-only) only="workload"; shift ;;
+            --pod-only)      only="pod"; shift ;;
+            --no-wait)       shift ;;
+            *) log_error "Unknown option: $1"; usage; exit 1 ;;
+        esac
+    done
+
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
+    fi
+    if [[ -n "$only" ]]; then
+        log_step "Disabling ${only} right-sizing"
+        case "$only" in
+            ns)       patch_mco_analytics_flags namespace=false ;;
+            virt)     patch_mco_analytics_flags virtualization=false ;;
+            workload) patch_mco_analytics_flags workload=false ;;
+            pod)      patch_mco_analytics_flags pod=false ;;
+        esac
+    elif [[ $support_rc -eq 0 ]]; then
+        log_step "Disabling right-sizing (namespace, virtualization, workload, pod)"
+        patch_mco_analytics_flags namespace=false virtualization=false workload=false pod=false
+    else
+        log_step "Disabling right-sizing (namespace, virtualization)"
+        patch_mco_analytics_flags namespace=false virtualization=false
+    fi
 
     log_success "Right-sizing disabled in MCO CR"
 }
@@ -393,29 +458,19 @@ do_status() {
         log_info "Mode: MCO (Policy-based)  [annotation=${annotation:-not set}]"
     fi
 
-    # MCO CR state
-    local state
-    state=$(get_rs_state)
-    local ns_state="${state%%:*}"
-    local virt_state="${state##*:}"
+    # MCO CR state: namespace|virtualization|workload|pod
+    local ns_state virt_state wl_state pod_state
+    IFS='|' read -r ns_state virt_state wl_state pod_state <<< "$(get_rs_state)"
     local rs_active=false
-    [[ "$ns_state" == "true" || "$virt_state" == "true" ]] && rs_active=true
+    [[ "$ns_state" == "true" || "$virt_state" == "true" || "$wl_state" == "true" || "$pod_state" == "true" ]] && rs_active=true
 
     echo ""
     log_info "MCO CR Right-Sizing:"
-    if [[ "$ns_state" == "true" ]]; then
-        log_success "  Namespace:      enabled"
-    elif [[ "$ns_state" == "false" ]]; then
-        log_info "  Namespace:      disabled"
-    else
-        log_warn "  Namespace:      ${ns_state}"
-    fi
-    if [[ "$virt_state" == "true" ]]; then
-        log_success "  Virtualization: enabled"
-    elif [[ "$virt_state" == "false" ]]; then
-        log_info "  Virtualization: disabled"
-    else
-        log_warn "  Virtualization: ${virt_state}"
+    _log_rs_flag "Namespace" "$ns_state"
+    _log_rs_flag "Virtualization" "$virt_state"
+    if workload_pod_rs_supported || [[ "$wl_state" != "unset" || "$pod_state" != "unset" ]]; then
+        _log_rs_flag "Workload" "$wl_state"
+        _log_rs_flag "Pod" "$pod_state"
     fi
 
     # ADC state (only relevant in MCOA mode)
@@ -426,11 +481,17 @@ do_status() {
         local adc_json
         adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" \
             -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
-        local ns_adc virt_adc
+        local ns_adc virt_adc wl_adc pod_adc
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null)
         virt_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformVirtualizationRightSizing") | .value' 2>/dev/null)
+        wl_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' 2>/dev/null)
+        pod_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformPodRightSizing") | .value' 2>/dev/null)
         log_info "  platformNamespaceRightSizing:      ${ns_adc:-not set (auto-enables)}"
-        log_info "  platformVirtualizationRightSizing:  ${virt_adc:-not set (auto-enables)}"
+        log_info "  platformVirtualizationRightSizing: ${virt_adc:-not set (auto-enables)}"
+        if workload_pod_rs_supported || [[ -n "$wl_adc" || -n "$pod_adc" ]]; then
+            log_info "  platformWorkloadRightSizing:       ${wl_adc:-not set}"
+            log_info "  platformPodRightSizing:            ${pod_adc:-not set}"
+        fi
 
         # MCA specHash check. The ManagedClusters are read once, here, for this
         # check and the ManifestWork one below (empty when the read failed).
@@ -460,8 +521,13 @@ do_status() {
     # Hub resources (not-found is only an error when that specific feature is enabled)
     local ns_not_found_log="log_info"
     local virt_not_found_log="log_info"
+    local wl_not_found_log="log_info"
+    local pod_not_found_log="log_info"
     [[ "$ns_state" == "true" ]] && ns_not_found_log="log_error"
     [[ "$virt_state" == "true" ]] && virt_not_found_log="log_error"
+    # Workload and pod ConfigMaps are created by MCOA only while delegated.
+    if [[ "$mode" == "mcoa" && "$wl_state" == "true" ]]; then wl_not_found_log="log_error"; fi
+    if [[ "$mode" == "mcoa" && "$pod_state" == "true" ]]; then pod_not_found_log="log_error"; fi
 
     echo ""
     log_info "Hub Resources:"
@@ -509,7 +575,7 @@ do_status() {
             elif [[ "$vendor" == "non-openshift" ]]; then
                 log_info "    $spoke_name: 0 PrometheusRules (non-OpenShift: MCOA renders none)"
             else
-                if [[ "$ns_state" == "true" || "$virt_state" == "true" ]]; then
+                if [[ "$rs_active" == "true" ]]; then
                     log_error "    $spoke_name: 0 PrometheusRules"
                 else
                     log_info "    $spoke_name: 0 PrometheusRules"
@@ -553,6 +619,18 @@ do_status() {
     else
         $virt_not_found_log "  rs-virt-config: not found"
     fi
+    if workload_pod_rs_supported || [[ "$wl_state" != "unset" || "$pod_state" != "unset" ]]; then
+        if resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
+            log_success "  $RS_WORKLOAD_CONFIGMAP: exists"
+        else
+            $wl_not_found_log "  $RS_WORKLOAD_CONFIGMAP: not found"
+        fi
+        if resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"; then
+            log_success "  $RS_POD_CONFIGMAP: exists"
+        else
+            $pod_not_found_log "  $RS_POD_CONFIGMAP: not found"
+        fi
+    fi
 
     # COO + Perses (only relevant in MCOA mode with RS active)
     if [[ "$mode" == "mcoa" && "$rs_active" == "true" ]]; then
@@ -579,13 +657,12 @@ do_status() {
         fi
 
         # Perses dashboards — validate against enabled features
-        local expected_dashboards=0
-        [[ "$ns_state" == "true" ]] && ((expected_dashboards += 1))
-        [[ "$virt_state" == "true" ]] && ((expected_dashboards += 3))
+        local expected_dashboards
+        expected_dashboards=$(rs_expected_dashboards "$ns_state" "$virt_state" "$wl_state" "$pod_state")
 
         local dashboard_count
-        dashboard_count=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -c "acm-rs\|acm-rightsizing" || true)
-        if [[ "$dashboard_count" -ge "$expected_dashboards" && "$expected_dashboards" -gt 0 ]]; then
+        dashboard_count=$(count_managed_rs_dashboards)
+        if [[ "$expected_dashboards" -gt 0 ]] && rs_expected_dashboards_present "$ns_state" "$virt_state" "$wl_state" "$pod_state"; then
             log_success "  Perses dashboards: $dashboard_count (expected $expected_dashboards)"
         elif [[ "$expected_dashboards" -eq 0 ]]; then
             log_info "  Perses dashboards: $dashboard_count (no RS features enabled)"
@@ -632,7 +709,7 @@ case "$1" in
     mcoa)    shift; do_switch_mcoa "$@" ;;
     mco)     shift; do_switch_mco "$@" ;;
     enable)  shift; do_enable "$@" ;;
-    disable) do_disable ;;
+    disable) shift; do_disable "$@" ;;
     status)  do_status ;;
     *) log_error "Unknown command: $1"; usage; exit 1 ;;
 esac

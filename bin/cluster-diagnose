@@ -584,12 +584,27 @@ check_klusterletaddonconfig() {
 # Section 5: Right-Sizing
 # =============================================================================
 
+# The right-sizing features that are on in the MCO CR, as the names of their
+# ConfigMaps (workload and pod exist from ACM 5.1 on).
+# Stdout: the names, one per line (empty when right-sizing is off or there is no
+#   MCO CR).
+# Returns: 0 read; 1 the read failed, which must not pass as "off".
+rs_enabled_configmaps() {
+    local mco cm
+    mco=$(kube_retry $KUBE_CLI get mco "$MCO_NAME" --ignore-not-found -o json --request-timeout=10s) || return 1
+    for cm in $(rs_profile_configmap_names); do
+        [[ "$(rs_profile_feature_state "$mco" "$cm")" != "enabled" ]] || echo "$cm"
+    done
+}
+
 # Check the right-sizing ConfigMaps and what delivers the rules: Policies in MCO
 # mode, the PrometheusRules in every cluster's ManifestWorks in MCOA mode. MCOA
 # renders them for OpenShift clusters only, so each of these is an issue: an
-# OpenShift cluster without rules, another cluster with rules, a vendor override,
-# a failed read. Vendor overrides are listed in MCOA mode even when MCO is not
-# Ready or RS is off: a leftover override changes what MCOA renders once RS is on.
+# OpenShift cluster without the rule of an enabled feature, another cluster with
+# rules, a vendor override, a failed read. A feature whose placementConfiguration
+# selects clusters is not compared per cluster: the ones it leaves out have no rule
+# on purpose. Vendor overrides are listed in MCOA mode even when MCO is not Ready or
+# RS is off: a leftover override changes what MCOA renders once RS is on.
 check_rs_resources() {
     # Delivery mode: MCOA on 5.x; on 2.17 when the MCO CR has the
     # right-sizing-capable annotation.
@@ -617,46 +632,47 @@ check_rs_resources() {
                 "$MCOA_VENDOR_OVERRIDE_NOTE"
         done <<< "$override_lines"
     fi
-    local vendors_unread_fix="Check the hub API and your access, then run cluster-diagnose again:
-         oc get managedcluster"
 
+    local rs_enabled=""
     if [[ "$MCO_READY" != "true" ]]; then
         record_skip "RS resources: MCO not Ready (skipped)"
+    elif ! rs_enabled=$(rs_enabled_configmaps); then
+        add_issue "WARN" "RS resources: could not read the MCO CR" "oc get mco $MCO_NAME -o yaml"
+    elif [[ -z "$rs_enabled" ]]; then
+        record_pass "RS: all features disabled"
+    fi
+    if [[ -z "$rs_enabled" ]]; then
         [[ "$vendors_read" == "true" ]] || \
-            add_issue "WARN" "MCOA vendor overrides: could not read the ManagedClusters" "$vendors_unread_fix"
+            add_issue "WARN" "MCOA vendor overrides: could not read the ManagedClusters" \
+                "Check the hub API and your access, then run cluster-diagnose again:
+         oc get managedcluster"
         return
     fi
 
-    local ns_enabled virt_enabled
-    ns_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' \
-        --request-timeout=10s 2>/dev/null || echo "")
-    virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' \
-        --request-timeout=10s 2>/dev/null || echo "")
-
-    if [[ "$ns_enabled" != "true" && "$virt_enabled" != "true" ]]; then
-        record_pass "RS: both features disabled"
-        [[ "$vendors_read" == "true" ]] || \
-            add_issue "WARN" "MCOA vendor overrides: could not read the ManagedClusters" "$vendors_unread_fix"
-        return
-    fi
-
-    # Check ConfigMaps
-    local cm_issues=0
-    if [[ "$ns_enabled" == "true" ]]; then
-        if ! resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" 2>/dev/null; then
+    # Check ConfigMaps. MCO mode has none for workload and pod right-sizing. MCOA
+    # uses its default placement (every cluster) while a ConfigMap is missing.
+    local cm cm_json cm_issues=0 expected_rules="" narrowed_rules=""
+    for cm in $rs_enabled; do
+        [[ "$rs_mode" == "mcoa" || "$cm" =~ ^rs-(namespace|virt)-config$ ]] || continue
+        if ! cm_json=$($KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o json --request-timeout=10s 2>/dev/null); then
+            cm_json=""
             ((cm_issues++)) || true
         fi
-    fi
-    if [[ "$virt_enabled" == "true" ]]; then
-        if ! resource_exists configmap rs-virt-config "$OBS_NAMESPACE" 2>/dev/null; then
-            ((cm_issues++)) || true
+        if jq -r '.data.placementConfiguration // ""' <<< "$cm_json" | grep -i 'requiredClusterSelector' >/dev/null; then
+            narrowed_rules+=" $(rs_profile_rule_name "$cm")"
+        else
+            expected_rules+=" $(rs_profile_rule_name "$cm")"
         fi
-    fi
+    done
 
     local delivery_issues=0
     if [[ "$rs_mode" == "mco" ]]; then
+        # Workload and pod have no Policy resources. A cluster with only those
+        # features on is not missing namespace or virtualization policies.
+        if [[ -z "$expected_rules$narrowed_rules" ]]; then
+            record_pass "RS resources (MCO mode): namespace and virtualization disabled"
+            return
+        fi
         # MCO mode — check Policies (use fully-qualified name to avoid Kyverno collision)
         local policy_count
         policy_count=$($KUBE_CLI get policy.policy.open-cluster-management.io \
@@ -675,7 +691,8 @@ check_rs_resources() {
         fi
     else
         # MCOA mode — check the ManifestWork PrometheusRules of every cluster
-        local mc rule_names mw_pr_total=0 unreadable="" not_read="" without_rules="" unexpected_rules=""
+        local mc rule_names rule missing mw_pr_total=0
+        local unreadable="" not_read="" without_rules="" missing_rules="" unexpected_rules=""
         [[ "$vendors_read" == "true" ]] || unreadable="the ManagedClusters"
         for mc in $(jq -r '.[].name' <<< "$vendors"); do
             # After one failed read the others are named, not read: on a sick
@@ -687,12 +704,26 @@ check_rs_resources() {
             # A failed read is not "no rules".
             if ! rule_names=$(mcoa_rs_rule_names "$mc"); then
                 unreadable="the ManifestWorks of $mc"
-            elif [[ -n "$rule_names" ]]; then
-                ((mw_pr_total += $(wc -l <<< "$rule_names"))) || true
-                [[ "$(mc_vendor_of "$vendors" "$mc")" != "non-openshift" ]] || unexpected_rules+=" $mc"
-            elif [[ "$(mc_vendor_of "$vendors" "$mc")" == "openshift" ]]; then
-                without_rules+=" $mc"
+                continue
             fi
+            [[ -z "$rule_names" ]] || ((mw_pr_total += $(wc -l <<< "$rule_names"))) || true
+            case "$(mc_vendor_of "$vendors" "$mc")" in
+                non-openshift)
+                    [[ -z "$rule_names" ]] || unexpected_rules+=" $mc"
+                    ;;
+                openshift)
+                    missing=""
+                    for rule in $expected_rules; do
+                        grep -Fx -- "$rule" <<< "$rule_names" >/dev/null || missing+=" $mc/$rule"
+                    done
+                    # A cluster with no rule at all is named once, not once per rule.
+                    if [[ -n "$missing" && -z "$rule_names" ]]; then
+                        without_rules+=" $mc"
+                    else
+                        missing_rules+="$missing"
+                    fi
+                    ;;
+            esac
         done
         [[ -z "$not_read" ]] || unreadable+=" (not read after that: $not_read)"
 
@@ -706,19 +737,27 @@ check_rs_resources() {
                 "MCOA should render none there. Look for render errors in its log:
          oc logs -n $OBS_NAMESPACE deployment/multicluster-observability-addon-manager --tail=100"
         fi
-        if [[ $cm_issues -gt 0 || -n "$without_rules" ]]; then
-            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, OpenShift clusters without PrometheusRules:${without_rules:- none}" \
+        local narrowed_note=""
+        [[ -z "$narrowed_rules" ]] || narrowed_note="not compared per cluster (their placementConfiguration selects clusters):$narrowed_rules"
+        if [[ $cm_issues -gt 0 || -n "$without_rules$missing_rules" ]]; then
+            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, OpenShift clusters without PrometheusRules:${without_rules:- none}${missing_rules:+, rules missing:$missing_rules}" \
                 "Restart MCOA addon manager:
          oc rollout restart deployment/multicluster-observability-addon-manager -n open-cluster-management-observability" \
-                "A cluster that placementConfiguration in the RS ConfigMaps leaves out has no rules on purpose."
+                "$narrowed_note"
         elif [[ -z "$unreadable$unexpected_rules" && ( $mw_pr_total -gt 0 || -z "$override_lines" ) ]]; then
-            local none_note=""
-            [[ $mw_pr_total -gt 0 ]] || none_note=" (no OpenShift ManagedCluster; MCOA renders none)"
-            record_pass "RS resources (MCOA mode): ConfigMaps present, $mw_pr_total ManifestWork PrometheusRule(s)$none_note"
+            local pass_note=""
+            if [[ -n "$narrowed_note" ]]; then
+                pass_note="; $narrowed_note"
+            elif [[ $mw_pr_total -eq 0 ]]; then
+                pass_note=" (no OpenShift ManagedCluster; MCOA renders none)"
+            fi
+            record_pass "RS resources (MCOA mode): ConfigMaps present, $mw_pr_total ManifestWork PrometheusRule(s)$pass_note"
         fi
     fi
 }
 
+# Check that Thanos has the namespace, workload and pod series of the features
+# that are on.
 check_rs_thanos_data() {
     if [[ "$MCO_READY" != "true" ]]; then
         record_skip "RS data in Thanos: MCO not Ready (skipped)"
@@ -735,20 +774,41 @@ check_rs_thanos_data() {
         return
     fi
 
-    local token
-    token=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
-    local ns_count
-    ns_count=$(curl -sk --connect-timeout 10 --max-time 15 \
-        -H "Authorization: Bearer $token" \
-        "https://${route_host}/api/v1/query" \
-        --data-urlencode 'query=count(acm_rs:namespace:cpu_request)' 2>/dev/null | \
-        jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
+    local rs_enabled
+    if ! rs_enabled=$(rs_enabled_configmaps); then
+        record_skip "RS data in Thanos: could not read the MCO CR (skipped)"
+        return
+    fi
 
-    if [[ "$ns_count" == "0" ]]; then
-        add_issue "WARN" "RS data in Thanos: 0 namespace RS series" \
-            "Check spoke metrics-collector (check 12) and Thanos health (check 6)"
+    local token cm level count detail="" empty=false
+    token=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
+    for cm in $rs_enabled; do
+        [[ "$cm" != "rs-virt-config" ]] || continue
+        level="${cm#rs-}"
+        level="${level%-config}"
+        # The daily rules run every 15m by default, and a plain instant query looks
+        # back less than that, so it finds nothing between two runs. 30m is what
+        # rs-e2e uses.
+        if ! count=$(curl -sk --connect-timeout 10 --max-time 15 \
+            -H "Authorization: Bearer $token" \
+            "https://${route_host}/api/v1/query" \
+            --data-urlencode "query=count(last_over_time(acm_rs:${level}:cpu_request[30m]))" 2>/dev/null | \
+            jq -er 'select(.status == "success") | .data.result[0].value[1] // "0"' 2>/dev/null); then
+            add_issue "WARN" "RS data in Thanos: the $level query failed" \
+                "Check rbac-query-proxy: oc get pods -n $OBS_NAMESPACE | grep rbac-query-proxy"
+            return
+        fi
+        detail+="${detail:+, }$count $level series"
+        [[ "$count" != "0" ]] || empty=true
+    done
+
+    if [[ -z "$detail" ]]; then
+        record_skip "RS data in Thanos: namespace, workload and pod right-sizing are off (skipped)"
+    elif [[ "$empty" == "true" ]]; then
+        add_issue "WARN" "RS data in Thanos: $detail" \
+            "Check spoke metrics-collector (check 12) and Thanos health (check 6). A feature that was just turned on has no series until its 1d rules have run."
     else
-        record_pass "RS data in Thanos: $ns_count namespace series"
+        record_pass "RS data in Thanos: $detail"
     fi
 }
 

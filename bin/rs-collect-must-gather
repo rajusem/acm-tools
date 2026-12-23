@@ -202,9 +202,15 @@ must_gather_config_blob() {
 must_gather_rendered_interval() {
     local dir="$1" cm="$2" kind="$3" rule_name group_pattern file json values value
     local first="" first_ms="" value_ms
-    [[ "$cm" == "rs-namespace-config" ]] && rule_name="acm-rs-namespace-prometheus-rules" || rule_name="acm-rs-virt-prometheus-rules"
-    # Rolling groups end in -5m.rule; daily groups end in -1d.rule or -1d.rules.
-    [[ "$kind" == "rolling" ]] && group_pattern='-5m\.rule$' || group_pattern='-1d\.rules?$'
+    case "$cm" in
+        rs-namespace-config) rule_name="acm-rs-namespace-prometheus-rules" ;;
+        rs-virt-config) rule_name="acm-rs-virt-prometheus-rules" ;;
+        rs-workload-config) rule_name="acm-rs-workload-prometheus-rules" ;;
+        rs-pod-config) rule_name="acm-rs-pod-prometheus-rules" ;;
+        *) return 1 ;;
+    esac
+    # Rolling groups end in -5m.rule or -5m.rules; daily groups end in -1d.rule or -1d.rules.
+    [[ "$kind" == "rolling" ]] && group_pattern='-5m\.rules?$' || group_pattern='-1d\.rules?$'
     for file in "$dir"/hub/manifests/*.json; do
         [[ -f "$file" ]] || continue
         json=$(must_gather_json "$file") || continue
@@ -433,12 +439,14 @@ do_analyze() {
     fi
 
     # --- RS enabled state ---
-    local ns_enabled="false" virt_enabled="false"
+    local ns_enabled="false" virt_enabled="false" wl_enabled="unset" pod_enabled="unset"
     if [[ -f "$mco_cr" ]]; then
         ns_enabled=$(grep -A1 "namespaceRightSizingRecommendation:" "$mco_cr" 2>/dev/null | grep "enabled:" | awk '{print $2}' || echo "unset")
         virt_enabled=$(grep -A1 "virtualizationRightSizingRecommendation:" "$mco_cr" 2>/dev/null | grep "enabled:" | awk '{print $2}' || echo "unset")
+        wl_enabled=$(grep -A1 "workloadRightSizingRecommendation:" "$mco_cr" 2>/dev/null | grep "enabled:" | awk '{print $2}' || echo "unset")
+        pod_enabled=$(grep -A1 "podRightSizingRecommendation:" "$mco_cr" 2>/dev/null | grep "enabled:" | awk '{print $2}' || echo "unset")
     fi
-    echo -e "  RS: namespace=${ns_enabled}, virtualization=${virt_enabled}"
+    echo -e "  RS: namespace=${ns_enabled}, virtualization=${virt_enabled}, workload=${wl_enabled:-unset}, pod=${pod_enabled:-unset}"
     echo ""
 
     # =====================================================================
@@ -505,9 +513,11 @@ do_analyze() {
 
         local adc_file="$dir/hub/resources/addondeploymentconfig.yaml"
         if [[ -f "$adc_file" ]] && ! grep -q "command failed" "$adc_file" 2>/dev/null; then
-            local ns_adc virt_adc
+            local ns_adc virt_adc wl_adc pod_adc
             ns_adc=$(grep -A1 "name: platformNamespaceRightSizing" "$adc_file" 2>/dev/null | grep "value:" | awk '{print $2}' || true)
             virt_adc=$(grep -A1 "name: platformVirtualizationRightSizing" "$adc_file" 2>/dev/null | grep "value:" | awk '{print $2}' || true)
+            wl_adc=$(grep -A1 "name: platformWorkloadRightSizing" "$adc_file" 2>/dev/null | grep "value:" | awk '{print $2}' || true)
+            pod_adc=$(grep -A1 "name: platformPodRightSizing" "$adc_file" 2>/dev/null | grep "value:" | awk '{print $2}' || true)
 
             # NS RS
             if [[ "$ns_enabled" == "true" && "$ns_adc" != "enabled" ]]; then
@@ -530,6 +540,29 @@ do_analyze() {
             else
                 log_success "ADC virtualization RS: ${virt_adc:-not set} (consistent)"
             fi
+
+            if [[ "$wl_enabled" != "unset" && -n "$wl_enabled" ]]; then
+                if [[ "$wl_enabled" == "true" && "$wl_adc" != "enabled" ]]; then
+                    log_error "ADC mismatch: workload RS enabled in MCO CR but ADC='${wl_adc:-not set}' (expected: enabled)"
+                    ((findings++)) || true
+                elif [[ "$wl_enabled" == "false" && "$wl_adc" == "enabled" ]]; then
+                    log_error "ADC mismatch: workload RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
+                    ((findings++)) || true
+                else
+                    log_success "ADC workload RS: ${wl_adc:-not set} (consistent)"
+                fi
+            fi
+            if [[ "$pod_enabled" != "unset" && -n "$pod_enabled" ]]; then
+                if [[ "$pod_enabled" == "true" && "$pod_adc" != "enabled" ]]; then
+                    log_error "ADC mismatch: pod RS enabled in MCO CR but ADC='${pod_adc:-not set}' (expected: enabled)"
+                    ((findings++)) || true
+                elif [[ "$pod_enabled" == "false" && "$pod_adc" == "enabled" ]]; then
+                    log_error "ADC mismatch: pod RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
+                    ((findings++)) || true
+                else
+                    log_success "ADC pod RS: ${pod_adc:-not set} (consistent)"
+                fi
+            fi
         else
             log_warn "AddOnDeploymentConfig not collected or not found"
             ((warnings++)) || true
@@ -543,7 +576,7 @@ do_analyze() {
     log_step "Resource Consistency"
 
     local rs_active=false
-    [[ "$ns_enabled" == "true" || "$virt_enabled" == "true" ]] && rs_active=true
+    [[ "$ns_enabled" == "true" || "$virt_enabled" == "true" || "$wl_enabled" == "true" || "$pod_enabled" == "true" ]] && rs_active=true
 
     # MCOA renders RS PrometheusRules for OpenShift clusters only, so the checks
     # below need the vendors (empty without a readable ManagedCluster snapshot).
@@ -763,6 +796,22 @@ do_analyze() {
                 ((findings++)) || true
             fi
         fi
+        if [[ "$wl_enabled" == "true" ]]; then
+            if grep -F "$RS_WORKLOAD_PROMETHEUSRULE" "$spoke_pr_file" >/dev/null 2>&1; then
+                log_success "Workload PrometheusRule on spoke: exists"
+            else
+                log_error "Workload PrometheusRule on spoke: missing (workload RS is enabled)"
+                ((findings++)) || true
+            fi
+        fi
+        if [[ "$pod_enabled" == "true" ]]; then
+            if grep -F "$RS_POD_PROMETHEUSRULE" "$spoke_pr_file" >/dev/null 2>&1; then
+                log_success "Pod PrometheusRule on spoke: exists"
+            else
+                log_error "Pod PrometheusRule on spoke: missing (pod RS is enabled)"
+                ((findings++)) || true
+            fi
+        fi
     fi
 
     # =====================================================================
@@ -872,6 +921,24 @@ do_analyze() {
                 ((findings++)) || true
             fi
         fi
+        if [[ "$wl_enabled" == "true" ]]; then
+            local wl_cm="$dir/hub/resources/configmap-${RS_WORKLOAD_CONFIGMAP}.yaml"
+            if [[ -f "$wl_cm" ]] && ! grep -q "command failed" "$wl_cm" 2>/dev/null; then
+                log_success "$RS_WORKLOAD_CONFIGMAP: exists"
+            else
+                log_error "$RS_WORKLOAD_CONFIGMAP: missing (workload RS is enabled)"
+                ((findings++)) || true
+            fi
+        fi
+        if [[ "$pod_enabled" == "true" ]]; then
+            local pod_cm="$dir/hub/resources/configmap-${RS_POD_CONFIGMAP}.yaml"
+            if [[ -f "$pod_cm" ]] && ! grep -q "command failed" "$pod_cm" 2>/dev/null; then
+                log_success "$RS_POD_CONFIGMAP: exists"
+            else
+                log_error "$RS_POD_CONFIGMAP: missing (pod RS is enabled)"
+                ((findings++)) || true
+            fi
+        fi
     fi
 
     # =====================================================================
@@ -888,6 +955,8 @@ do_analyze() {
         fi
         analyze_eval_config "$dir" rs-namespace-config
         analyze_eval_config "$dir" rs-virt-config
+        analyze_eval_config "$dir" rs-workload-config
+        analyze_eval_config "$dir" rs-pod-config
 
         local mcoa_log="$dir/hub/logs/mcoa-addon-manager.log"
         if [[ -f "$mcoa_log" ]] && ! grep -q "command failed" "$mcoa_log" 2>/dev/null; then
@@ -1295,6 +1364,8 @@ do_collect() {
         echo "MCO CR state:"
         grep -A2 "namespaceRightSizingRecommendation:" "$output_dir/hub/resources/mco-cr.yaml" 2>/dev/null | head -3 || echo "  (not found)"
         grep -A2 "virtualizationRightSizingRecommendation:" "$output_dir/hub/resources/mco-cr.yaml" 2>/dev/null | head -3 || echo "  (not found)"
+        grep -A2 "workloadRightSizingRecommendation:" "$output_dir/hub/resources/mco-cr.yaml" 2>/dev/null | head -3 || echo "  (not found)"
+        grep -A2 "podRightSizingRecommendation:" "$output_dir/hub/resources/mco-cr.yaml" 2>/dev/null | head -3 || echo "  (not found)"
 
         # File listing
         echo ""

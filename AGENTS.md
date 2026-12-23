@@ -7,7 +7,7 @@ This file provides guidance to AI coding assistants (Claude Code, Cursor, GitHub
 **CRITICAL: This project handles cluster credentials. Follow these rules strictly.**
 
 - NEVER output, log, or commit kubeconfig tokens (`sha256~...`), pull secret JSON (`"auths": {`), or base64-encoded credentials
-- NEVER read or display the contents of `install-custom-acm/pull-secret.json`
+- NEVER read or display the contents of any `install-custom-acm/*pull-secret*.json` file (`pull-secret.json`, `art-pull-secret.json`, ...)
 - NEVER write credentials to temp files — pipe via stdin (e.g., `--from-file=kubeconfig=/dev/stdin <<< "$var"`)
 - NEVER echo or log `$KUBECONFIG` contents, auto-import secrets, or `bootstrap-hub-kubeconfig` values
 - When showing example commands with tokens, always use placeholder values (`sha256~XXXX`)
@@ -44,7 +44,7 @@ All scripts live in `bin/` and source `lib/common.sh`. Run any script with `--he
 | `upgrade-acm` | Upgrade ACM/MCE via OLM; `list-channels`, `apply-mce-catalog`, `fix-mce` for stable-5.0 |
 | `setup-observability` | Install/uninstall MCO, object storage, and observability pipeline |
 | `image-override` | Build, push, and apply custom MCO/MCOA images from local repos |
-| `rs-e2e` | End-to-end right-sizing validation (39 phase entries, including configurable evaluation intervals, percentile profiles, MCO/MCOA modes, and data-plane) |
+| `rs-e2e` | End-to-end right-sizing validation (40 phase entries, including configurable evaluation intervals, percentile profiles, MCO/MCOA modes, non-OpenShift vendor simulation, and data-plane) |
 | `rs-status` | Dashboard showing right-sizing state (mode, ConfigMaps, ADC, policies) |
 | `rs-mode-switch` | Switch between MCO and MCOA right-sizing modes |
 | `rs-collect-must-gather` | Collect diagnostic data for right-sizing issues |
@@ -94,4 +94,6 @@ Stand-alone helpers (Python) live in `utility/`; see `utility/README.md`. They d
 - Test `--help` / `-h` first (no cluster connection needed)
 - Test `status` subcommands before mutating ones
 - After script changes, verify with a real cluster — bash pitfalls often only manifest at runtime
+- To exercise MCOA's non-OpenShift paths on an OCP spoke, set the `mcoa-override-vendor` annotation on the ManagedCluster. On ACM 5.0 it is inert on its own: MCOA registers `AgentDeployTriggerClusterFilter` on **labels** only, so also change a throwaway label (to a new value) to raise the re-render event. Later MCOA (5.1, main) also re-renders on the annotation; the label is then harmless. Set and remove the annotation and the label in one `--type=merge` patch, so the label event never sees a half-set override and MCOA re-renders with the real vendor already restored. The hub is the ManagedCluster labelled `local-cluster=true` (MCOA's `IsHubCluster`), not the one named `local-cluster`. The ACM-48483 regression (endpoint-monitoring-operator proxy, service-CA Service, ServiceMonitor, metrics RBAC) only shows while MCOA platform and user-workload metrics collection are off: before the fix (stolostron/multicluster-observability-addon#737: `fa068b19` on release-5.0, `e7af7822` on release-5.1 and main) those templates keyed off `deployNonOCPStack`, which is true as soon as collection is on. From 5.1, MCOA with collection on renders a `monitoring.rhobs/v1` `endpoint-monitoring-operator-metrics` ServiceMonitor for non-OpenShift clusters; only a `monitoring.coreos.com` one is wrong there. MCOA ships COO resources to OpenShift clusters only — the monitoring UIPlugin when a UI feature such as incident detection is on, and the COO install itself (its OLM Subscription) when no COO was installed outside MCOA — so the override removes them from the spoke and the lift recreates them. Never touch the `vendor`/`openshiftVersion` labels — ACM's clusterinfo controller reverts them, MCO reads them, and Placements select on them. Lifting the override restores the ManifestWork spec in seconds but the addon stays `Available=Unknown/NoProbeResult` for ~2.5 min while the work agent recreates the OpenShift-only resources and re-probes, so wait on the addon condition, not on the spec, before treating the cluster as clean
+- MCOA renders no `endpoint-monitoring-operator-tls` Secret on OpenShift either — the service-CA operator mints it from a Service annotation. Do not use its absence as evidence of a non-OpenShift render; assert on the annotated Service, the ServiceMonitor and the metrics RBAC instead
 

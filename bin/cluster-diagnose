@@ -597,7 +597,15 @@ check_rs_resources() {
     virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' \
         --request-timeout=10s 2>/dev/null || echo "")
-    if workload_pod_rs_supported; then
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        add_issue "WARN" "RS: could not read the MCO CRD for workload and pod right-sizing" \
+            "Retry after the API server is reachable:
+         oc explain mco.spec.capabilities.platform.analytics.workloadRightSizingRecommendation"
+        return
+    fi
+    if [[ $support_rc -eq 0 ]]; then
         wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
             -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' \
             --request-timeout=10s 2>/dev/null || echo "")
@@ -672,29 +680,46 @@ check_rs_resources() {
             record_pass "RS resources (MCO mode): ConfigMaps present, $policy_count Policy(s)"
         fi
     else
-        # MCOA mode — check ManifestWork PrometheusRules
-        local mc_list mw_pr_total=0
+        # MCOA mode — check ManifestWork PrometheusRules by name for each enabled feature.
+        local mc_list mw_pr_total=0 missing_rules=""
+        local -a expected_rules=()
+        [[ "$ns_enabled" == "true" ]] && expected_rules+=("acm-rs-namespace-prometheus-rules")
+        [[ "$virt_enabled" == "true" ]] && expected_rules+=("acm-rs-virt-prometheus-rules")
+        [[ "$wl_enabled" == "true" ]] && expected_rules+=("$RS_WORKLOAD_PROMETHEUSRULE")
+        [[ "$pod_enabled" == "true" ]] && expected_rules+=("$RS_POD_PROMETHEUSRULE")
         mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
             --request-timeout=10s 2>/dev/null || echo "")
         for mc in $mc_list; do
-            local pr_count
-            pr_count=$($KUBE_CLI get manifestwork -n "$mc" -o json \
+            local pr_names
+            pr_names=$($KUBE_CLI get manifestwork -n "$mc" -o json \
                 --request-timeout=10s 2>/dev/null | python3 -c "
 import sys,json
 mws=json.load(sys.stdin).get('items',[])
-total=0
+names=[]
 for mw in mws:
     for m in mw.get('spec',{}).get('workload',{}).get('manifests',[]):
         name=m.get('metadata',{}).get('name','')
         if m.get('kind')=='PrometheusRule' and 'acm-rs' in name and 'acm-rs-gpu' not in name:
-            total+=1
-print(total)
-" 2>/dev/null || echo "0")
+            names.append(name)
+print(' '.join(names))
+" 2>/dev/null || echo "")
+            local pr_count=0
+            [[ -n "$pr_names" ]] && pr_count=$(wc -w <<< "$pr_names" | tr -d ' ')
             ((mw_pr_total += pr_count)) || true
+            # A cluster with no RS rules is already counted above. A cluster that
+            # rendered some rules must render the rule of every enabled feature.
+            if [[ "$pr_count" -gt 0 ]]; then
+                local rule
+                for rule in "${expected_rules[@]}"; do
+                    if [[ " $pr_names " != *" $rule "* ]]; then
+                        missing_rules+="${missing_rules:+, }$mc/$rule"
+                    fi
+                done
+            fi
         done
 
-        if [[ $cm_issues -gt 0 || $mw_pr_total -eq 0 ]]; then
-            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, $mw_pr_total ManifestWork PrometheusRule(s)" \
+        if [[ $cm_issues -gt 0 || $mw_pr_total -eq 0 || -n "$missing_rules" ]]; then
+            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, $mw_pr_total ManifestWork PrometheusRule(s)${missing_rules:+, missing $missing_rules}" \
                 "Restart MCOA addon manager:
          oc rollout restart deployment/multicluster-observability-addon-manager -n open-cluster-management-observability"
         else
@@ -730,8 +755,13 @@ check_rs_thanos_data() {
 
     # Only query workload and pod series while that feature is enabled.
     # A supported CRD with the feature off has no series, and that is healthy.
-    local wl_enabled="" pod_enabled="" wl_count="" pod_count=""
-    if workload_pod_rs_supported; then
+    local wl_enabled="" pod_enabled="" wl_count="" pod_count="" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        record_skip "RS data in Thanos: could not read the MCO CRD for workload and pod right-sizing"
+        return
+    fi
+    if [[ $support_rc -eq 0 ]]; then
         wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
             -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' \
             --request-timeout=10s 2>/dev/null || echo "")

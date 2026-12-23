@@ -109,8 +109,8 @@ kube_retry() {
     local stderr_file
     stderr_file=$(mktemp) || return 1
     while true; do
-        "$@" 2>"$stderr_file"
-        rc=$?
+        rc=0
+        "$@" 2>"$stderr_file" || rc=$?
         if [[ $rc -eq 0 ]]; then
             cat "$stderr_file" >&2
             rm -f "$stderr_file"
@@ -211,9 +211,9 @@ GLOBAL_SET_NAMESPACE="open-cluster-management-global-set"
 RS_ANNOTATION="observability.open-cluster-management.io/right-sizing-capable"
 ANALYTICS_NAMESPACE="observability-analytics"
 
-# Workload and pod right-sizing. Present on current MCO CRDs; absent on ACM 2.16
-# and on 2.17 builds from before these fields shipped. MCOA owns the ConfigMaps
-# and PrometheusRules (no Policy resources).
+# Workload and pod right-sizing. Present on MCO CRDs from ACM 5.1 and main.
+# Absent on ACM 2.16, 2.17, and 5.0. MCOA owns the ConfigMaps and
+# PrometheusRules (no Policy resources).
 RS_WORKLOAD_CONFIGMAP="rs-workload-config"
 RS_POD_CONFIGMAP="rs-pod-config"
 RS_WORKLOAD_PROMETHEUSRULE="acm-rs-workload-prometheus-rules"
@@ -232,6 +232,23 @@ rs_expected_dashboards() {
     echo "$n"
 }
 
+# rs_expected_dashboards_present succeeds when every dashboard required by the
+# enabled features exists. Extra leftover dashboards do not make the check pass.
+rs_expected_dashboards_present() {
+    local ns="$1" virt="$2" wl="$3" pod="$4" db
+    local -a names=()
+    [[ "$ns" == "true" ]] && names+=("acm-rs-namespace-overview")
+    if [[ "$virt" == "true" ]]; then
+        names+=("acm-rightsizing-openshift-virtualization" "acm-rightsizing-vm-overestimation" "acm-rightsizing-vm-underestimation")
+    fi
+    [[ "$wl" == "true" ]] && names+=("acm-rs-workload-overview" "acm-rs-workload-detail")
+    [[ "$pod" == "true" ]] && names+=("acm-rs-pod-overview" "acm-rs-pod-detail")
+    for db in "${names[@]}"; do
+        $KUBE_CLI get persesdashboard "$db" -n "$ANALYTICS_NAMESPACE" --request-timeout=10s >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
 # count_managed_rs_dashboards prints how many namespace, virtualization,
 # workload, and pod Perses dashboards exist. The GPU dashboard is omitted
 # because enable/disable does not manage it, and it must not fill the count.
@@ -245,9 +262,11 @@ count_managed_rs_dashboards() {
     printf '%s\n' "$filtered" | wc -l | tr -d ' '
 }
 
-# workload_pod_rs_supported — true when the hub MCO CRD has workload right-sizing.
+# workload_pod_rs_supported — whether the hub MCO CRD has workload right-sizing.
 # A missing field is cached for this process. API and connection errors are not,
 # so a blip cannot hide the feature for the rest of the run.
+# Returns: 0 the field exists; 1 the CRD does not have it; 2 the CRD could not
+#   be read. Callers that change cluster state must stop on 2.
 workload_pod_rs_supported() {
     case "${_WORKLOAD_POD_RS_SUPPORTED:-}" in
         yes) return 0 ;;
@@ -266,9 +285,20 @@ workload_pod_rs_supported() {
     fi
     if [[ "${_WORKLOAD_POD_RS_EXPLAIN_WARNED:-}" != "yes" ]]; then
         _WORKLOAD_POD_RS_EXPLAIN_WARNED=yes
-        log_warn "Could not read the MCO CRD for workload right-sizing; treating it as unsupported for this call" >&2
+        log_warn "Could not read the MCO CRD for workload right-sizing" >&2
     fi
-    return 1
+    return 2
+}
+
+# require_workload_pod_rs_decision stops a mutating caller when the CRD read failed.
+# Returns: 0 supported; 1 unsupported; 2 unknown (already logged).
+require_workload_pod_rs_decision() {
+    local rc=0
+    workload_pod_rs_supported || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+    fi
+    return "$rc"
 }
 
 # patch_mco_analytics_flags namespace=true virtualization=false [workload=true] [pod=false]
@@ -286,7 +316,13 @@ patch_mco_analytics_flags() {
             namespace)      parts+=("\"namespaceRightSizingRecommendation\":{\"enabled\":${val}}") ;;
             virtualization) parts+=("\"virtualizationRightSizingRecommendation\":{\"enabled\":${val}}") ;;
             workload|pod)
-                if ! workload_pod_rs_supported; then
+                local support_rc=0
+                workload_pod_rs_supported || support_rc=$?
+                if [[ $support_rc -eq 2 ]]; then
+                    log_error "Could not tell whether this MCO CRD has ${key} right-sizing"
+                    return 1
+                fi
+                if [[ $support_rc -ne 0 ]]; then
                     log_error "This MCO CRD does not have ${key} right-sizing"
                     return 1
                 fi
@@ -859,6 +895,9 @@ rs_profile_rules_match() {
 }
 
 release_is_50()  { [[ "$RS_RELEASE" == "5.0"  ]]; }
+# Any ACM 5.x hub. They are MCOA-only, with no MCO mode to switch to. An
+# auto-detected 5.x hub is "5.0"; only an explicit --release 5.1 gives "5.1".
+release_is_5x()  { [[ "$RS_RELEASE" == 5.* ]]; }
 release_is_217() { [[ "$RS_RELEASE" == "2.17" ]]; }
 release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }
 

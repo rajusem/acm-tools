@@ -33,10 +33,11 @@ usage() {
     echo ""
     echo "Options:"
     echo "  --no-wait         Skip waiting for reconciliation"
-    echo "  --ns-only         enable: namespace on, others off. disable: namespace off"
-    echo "  --virt-only       enable: virtualization on, others off. disable: virtualization off"
-    echo "  --workload-only   enable: workload on, others off. disable: workload off"
-    echo "  --pod-only        enable: pod on, others off. disable: pod off"
+    echo "  --ns-only         Change only namespace right-sizing"
+    echo "  --virt-only       Change only virtualization right-sizing"
+    echo "  --workload-only   Change only workload right-sizing"
+    echo "  --pod-only        Change only pod right-sizing"
+    echo "  --no-wait applies to mcoa and mco. enable and disable accept it and ignore it."
     echo ""
     echo "Workload and pod flags are written only when the MCO CRD has those fields."
     echo "With no flag, enable turns namespace, virtualization, workload, and pod on."
@@ -333,25 +334,25 @@ do_switch_mco() {
     do_status
 }
 
-# apply_only_flag sets every feature false, then the named one to $on (true|false).
+# apply_only_flag changes only the named feature.
 apply_only_flag() {
-    local only="$1" on="$2"
-    local ns=false virt=false wl=false pod=false
-    case "$only" in
-        ns)       ns="$on" ;;
-        virt)     virt="$on" ;;
-        workload) wl="$on" ;;
-        pod)      pod="$on" ;;
-    esac
-    if workload_pod_rs_supported; then
-        patch_mco_analytics_flags "namespace=$ns" "virtualization=$virt" "workload=$wl" "pod=$pod"
-    else
-        if [[ "$only" == "workload" || "$only" == "pod" ]]; then
-            log_error "This MCO CRD does not have ${only} right-sizing"
-            exit 1
-        fi
-        patch_mco_analytics_flags "namespace=$ns" "virtualization=$virt"
+    local only="$1" on="$2" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
     fi
+    case "$only" in
+        ns)       patch_mco_analytics_flags "namespace=$on" ;;
+        virt)     patch_mco_analytics_flags "virtualization=$on" ;;
+        workload|pod)
+            if [[ $support_rc -ne 0 ]]; then
+                log_error "This MCO CRD does not have ${only} right-sizing"
+                exit 1
+            fi
+            patch_mco_analytics_flags "${only}=$on"
+            ;;
+    esac
 }
 
 do_enable() {
@@ -363,14 +364,21 @@ do_enable() {
             --virt-only)     only="virt"; shift ;;
             --workload-only) only="workload"; shift ;;
             --pod-only)      only="pod"; shift ;;
+            --no-wait)       shift ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
 
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
+    fi
     if [[ -n "$only" ]]; then
         log_step "Enabling right-sizing (${only} only)"
         apply_only_flag "$only" true
-    elif workload_pod_rs_supported; then
+    elif [[ $support_rc -eq 0 ]]; then
         log_step "Enabling right-sizing (namespace, virtualization, workload, pod)"
         patch_mco_analytics_flags namespace=true virtualization=true workload=true pod=true
     else
@@ -390,10 +398,17 @@ do_disable() {
             --virt-only)     only="virt"; shift ;;
             --workload-only) only="workload"; shift ;;
             --pod-only)      only="pod"; shift ;;
+            --no-wait)       shift ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
 
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        exit 1
+    fi
     if [[ -n "$only" ]]; then
         log_step "Disabling ${only} right-sizing"
         case "$only" in
@@ -402,7 +417,7 @@ do_disable() {
             workload) patch_mco_analytics_flags workload=false ;;
             pod)      patch_mco_analytics_flags pod=false ;;
         esac
-    elif workload_pod_rs_supported; then
+    elif [[ $support_rc -eq 0 ]]; then
         log_step "Disabling right-sizing (namespace, virtualization, workload, pod)"
         patch_mco_analytics_flags namespace=false virtualization=false workload=false pod=false
     else
@@ -615,7 +630,7 @@ do_status() {
 
         local dashboard_count
         dashboard_count=$(count_managed_rs_dashboards)
-        if [[ "$dashboard_count" -ge "$expected_dashboards" && "$expected_dashboards" -gt 0 ]]; then
+        if [[ "$expected_dashboards" -gt 0 ]] && rs_expected_dashboards_present "$ns_state" "$virt_state" "$wl_state" "$pod_state"; then
             log_success "  Perses dashboards: $dashboard_count (expected $expected_dashboards)"
         elif [[ "$expected_dashboards" -eq 0 ]]; then
             log_info "  Perses dashboards: $dashboard_count (no RS features enabled)"

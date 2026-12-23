@@ -72,16 +72,18 @@ status_load_manifestworks() {
     for mc in $mc_list; do
         mws_json=$($KUBE_CLI get manifestwork -n "$mc" -o json --request-timeout=10s 2>/dev/null || echo "")
         jq -e . >/dev/null 2>&1 <<< "$mws_json" || continue
-        # Rolling groups end in -5m.rule; daily groups end in -1d.rule or
-        # -1d.rules (acm-right-sizing-namespace-1d.rules).
+        # Rolling groups end in -5m.rule or -5m.rules; daily groups end in
+        # -1d.rule or -1d.rules.
         values=$(jq -r --arg pattern "$MCOA_MW_PATTERN" '
             .items[]? | select(.metadata.name | test($pattern)) |
             .spec.workload.manifests[]? | select(.kind == "PrometheusRule") |
             .metadata.name as $rule | .spec.groups[]? | select(.interval | type == "string") |
             (if $rule == "acm-rs-namespace-prometheus-rules" then "namespace"
              elif $rule == "acm-rs-virt-prometheus-rules" then "virtualization"
+             elif $rule == "acm-rs-workload-prometheus-rules" then "workload"
+             elif $rule == "acm-rs-pod-prometheus-rules" then "pod"
              else empty end) as $owner |
-            (if (.name | test("-5m\\.rule$")) then "rolling"
+            (if (.name | test("-5m\\.rules?$")) then "rolling"
              elif (.name | test("-1d\\.rules?$")) then "daily"
              else empty end) as $kind |
             [$owner + "_" + $kind, .interval] | @tsv
@@ -125,6 +127,10 @@ status_rendered_interval() {
         rs-namespace-config:daily) slot="namespace_daily" ;;
         rs-virt-config:rolling) slot="virtualization_rolling" ;;
         rs-virt-config:daily) slot="virtualization_daily" ;;
+        rs-workload-config:rolling) slot="workload_rolling" ;;
+        rs-workload-config:daily) slot="workload_daily" ;;
+        rs-pod-config:rolling) slot="pod_rolling" ;;
+        rs-pod-config:daily) slot="pod_daily" ;;
         *) return 1 ;;
     esac
     status_load_manifestworks
@@ -399,7 +405,10 @@ show_status() {
     if [[ "$mcoa_active" == true ]]; then
         profile_reports=$(status_profile_reports)
     fi
-    for cm in rs-namespace-config rs-virt-config; do
+    for cm in rs-namespace-config rs-virt-config rs-workload-config rs-pod-config; do
+        if [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]] && [[ "$mcoa_active" != true ]]; then
+            continue
+        fi
         if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
             echo -e "    ${GREEN}$cm: exists${NC}"
             if [[ "$mcoa_active" == true ]]; then
@@ -433,19 +442,10 @@ show_status() {
                     echo -e "      ${YELLOW}warning: evaluationInterval is coarser than evaluationInterval1d${NC}"
                 fi
             fi
+        elif [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]]; then
+            continue
         else
-            # A missing workload or pod ConfigMap is a failure only while MCOA
-            # owns right-sizing and that feature is enabled.
-            local missing_color="$RED"
-            case "$cm" in
-                "$RS_WORKLOAD_CONFIGMAP")
-                    [[ "$mcoa_active" == "true" && "$wl_enabled" == "true" ]] || missing_color="$YELLOW"
-                    ;;
-                "$RS_POD_CONFIGMAP")
-                    [[ "$mcoa_active" == "true" && "$pod_enabled" == "true" ]] || missing_color="$YELLOW"
-                    ;;
-            esac
-            echo -e "    ${missing_color}$cm: not found${NC}"
+            echo -e "    ${RED}$cm: not found${NC}"
         fi
     done
     if [[ "$mcoa_active" == true ]]; then
@@ -454,8 +454,7 @@ show_status() {
         for cm in rs-workload-config rs-pod-config; do
             feature_state=$(rs_profile_feature_state "$mco_json" "$cm")
             if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
-                echo -e "    ${GREEN}$cm: exists${NC}"
-                status_print_profiles "$cm" "$profile_reports"
+                continue
             elif [[ "$feature_state" == "enabled" ]]; then
                 echo -e "    ${RED}$cm: not found${NC}"
             elif [[ "$feature_state" == "disabled" ]]; then
@@ -663,7 +662,7 @@ show_status() {
         dash_lines=$($KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" --no-headers 2>/dev/null | grep -E 'acm-rs|acm-rightsizing' || true)
         if [[ "$expected_dashboards" -eq 0 ]]; then
             dash_color="$YELLOW"
-        elif [[ "$dashboard_count" -ge "$expected_dashboards" ]]; then
+        elif rs_expected_dashboards_present "$ns_enabled" "$virt_enabled" "$wl_enabled" "$pod_enabled"; then
             dash_color="$GREEN"
         else
             dash_color="$RED"
@@ -702,7 +701,7 @@ show_status() {
 # Globals: loads STATUS_RENDERED_INTERVALS (status_load_manifestworks).
 # Stdout: the JSON object. Reads the cluster only.
 show_status_json() {
-    local annotation="" ns_enabled virt_enabled wl_enabled pod_enabled ns_adc virt_adc wl_adc pod_adc ns_config_json virt_config_json
+    local annotation="" ns_enabled virt_enabled wl_enabled pod_enabled ns_adc virt_adc wl_adc pod_adc ns_config_json virt_config_json wl_config_json pod_config_json
 
     annotation=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}" 2>/dev/null || echo "")
@@ -739,12 +738,20 @@ show_status_json() {
 
     ns_config_json="null"
     virt_config_json="null"
+    wl_config_json="null"
+    pod_config_json="null"
     status_load_manifestworks
     if resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
         ns_config_json=$(status_rs_config_json rs-namespace-config)
     fi
     if resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
         virt_config_json=$(status_rs_config_json rs-virt-config)
+    fi
+    if resource_exists configmap rs-workload-config "$OBS_NAMESPACE"; then
+        wl_config_json=$(status_rs_config_json rs-workload-config)
+    fi
+    if resource_exists configmap rs-pod-config "$OBS_NAMESPACE"; then
+        pod_config_json=$(status_rs_config_json rs-pod-config)
     fi
 
     jq -n \
@@ -761,6 +768,8 @@ show_status_json() {
         --arg pod_adc "${pod_adc:-null}" \
         --argjson ns_config "$ns_config_json" \
         --argjson virt_config "$virt_config_json" \
+        --argjson wl_config "$wl_config_json" \
+        --argjson pod_config "$pod_config_json" \
         --argjson profiles "$profile_reports" \
         '{
             mode: $mode,
@@ -780,7 +789,9 @@ show_status_json() {
             },
             rs_config: {
                 namespace: $ns_config,
-                virtualization: $virt_config
+                virtualization: $virt_config,
+                workload: $wl_config,
+                pod: $pod_config
             },
             profiles: $profiles
         }'

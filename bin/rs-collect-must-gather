@@ -102,9 +102,15 @@ must_gather_config_blob() {
 must_gather_rendered_interval() {
     local dir="$1" cm="$2" kind="$3" rule_name group_pattern file json values value
     local first="" first_ms="" value_ms
-    [[ "$cm" == "rs-namespace-config" ]] && rule_name="acm-rs-namespace-prometheus-rules" || rule_name="acm-rs-virt-prometheus-rules"
-    # Rolling groups end in -5m.rule; daily groups end in -1d.rule or -1d.rules.
-    [[ "$kind" == "rolling" ]] && group_pattern='-5m\.rule$' || group_pattern='-1d\.rules?$'
+    case "$cm" in
+        rs-namespace-config) rule_name="acm-rs-namespace-prometheus-rules" ;;
+        rs-virt-config) rule_name="acm-rs-virt-prometheus-rules" ;;
+        rs-workload-config) rule_name="acm-rs-workload-prometheus-rules" ;;
+        rs-pod-config) rule_name="acm-rs-pod-prometheus-rules" ;;
+        *) return 1 ;;
+    esac
+    # Rolling groups end in -5m.rule or -5m.rules; daily groups end in -1d.rule or -1d.rules.
+    [[ "$kind" == "rolling" ]] && group_pattern='-5m\.rules?$' || group_pattern='-1d\.rules?$'
     for file in "$dir"/hub/manifests/*.json; do
         [[ -f "$file" ]] || continue
         json=$(must_gather_json "$file") || continue
@@ -438,10 +444,10 @@ do_analyze() {
             if [[ "$wl_enabled" != "unset" && -n "$wl_enabled" ]]; then
                 if [[ "$wl_enabled" == "true" && "$wl_adc" != "enabled" ]]; then
                     log_error "ADC mismatch: workload RS enabled in MCO CR but ADC='${wl_adc:-not set}' (expected: enabled)"
-                    ((findings++))
+                    ((findings++)) || true
                 elif [[ "$wl_enabled" == "false" && "$wl_adc" == "enabled" ]]; then
                     log_error "ADC mismatch: workload RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
-                    ((findings++))
+                    ((findings++)) || true
                 else
                     log_success "ADC workload RS: ${wl_adc:-not set} (consistent)"
                 fi
@@ -449,10 +455,10 @@ do_analyze() {
             if [[ "$pod_enabled" != "unset" && -n "$pod_enabled" ]]; then
                 if [[ "$pod_enabled" == "true" && "$pod_adc" != "enabled" ]]; then
                     log_error "ADC mismatch: pod RS enabled in MCO CR but ADC='${pod_adc:-not set}' (expected: enabled)"
-                    ((findings++))
+                    ((findings++)) || true
                 elif [[ "$pod_enabled" == "false" && "$pod_adc" == "enabled" ]]; then
                     log_error "ADC mismatch: pod RS disabled in MCO CR but ADC='enabled' (expected: disabled)"
-                    ((findings++))
+                    ((findings++)) || true
                 else
                     log_success "ADC pod RS: ${pod_adc:-not set} (consistent)"
                 fi
@@ -590,7 +596,7 @@ do_analyze() {
                 log_success "Workload PrometheusRule on spoke: exists"
             else
                 log_error "Workload PrometheusRule on spoke: missing (workload RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
         if [[ "$pod_enabled" == "true" ]]; then
@@ -598,7 +604,7 @@ do_analyze() {
                 log_success "Pod PrometheusRule on spoke: exists"
             else
                 log_error "Pod PrometheusRule on spoke: missing (pod RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
     fi
@@ -716,7 +722,7 @@ do_analyze() {
                 log_success "$RS_WORKLOAD_CONFIGMAP: exists"
             else
                 log_error "$RS_WORKLOAD_CONFIGMAP: missing (workload RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
         if [[ "$pod_enabled" == "true" ]]; then
@@ -725,7 +731,7 @@ do_analyze() {
                 log_success "$RS_POD_CONFIGMAP: exists"
             else
                 log_error "$RS_POD_CONFIGMAP: missing (pod RS is enabled)"
-                ((findings++))
+                ((findings++)) || true
             fi
         fi
     fi
@@ -744,6 +750,8 @@ do_analyze() {
         fi
         analyze_eval_config "$dir" rs-namespace-config
         analyze_eval_config "$dir" rs-virt-config
+        analyze_eval_config "$dir" rs-workload-config
+        analyze_eval_config "$dir" rs-pod-config
 
         local mcoa_log="$dir/hub/logs/mcoa-addon-manager.log"
         if [[ -f "$mcoa_log" ]] && ! grep -q "command failed" "$mcoa_log" 2>/dev/null; then

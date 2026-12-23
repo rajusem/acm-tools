@@ -440,11 +440,17 @@ RS_VM_DASHBOARDS=("acm-rightsizing-openshift-virtualization" "acm-rightsizing-vm
 TIMEOUT_PERSES_DASHBOARD="${TIMEOUT_PERSES_DASHBOARD:-300}"
 
 # Returns: 0 present; 1 absent; 2 the read failed.
+# A missing PersesDashboard CRD is absence: oc exits 1 for that even with
+# --ignore-not-found. Phase 4a runs in MCO mode, where the CRD is often not
+# installed yet.
 perses_dashboard_exists() {
     local out rc=0
     out=$($KUBE_CLI get persesdashboard "$1" -n "$ANALYTICS_NAMESPACE" \
         --ignore-not-found -o name --request-timeout=20s 2>/dev/null) || rc=$?
     if [[ $rc -ne 0 ]]; then
+        out=$($KUBE_CLI get crd persesdashboards.perses.dev --ignore-not-found -o name \
+            --request-timeout=20s 2>/dev/null) || return 2
+        [[ -z "$out" ]] && return 1
         return 2
     fi
     [[ -n "$out" ]]
@@ -2035,14 +2041,16 @@ capture_rs_rule_configs() {
         E2E_CAPTURED_VIRT_RULE_CONFIG=$(rs_rule_config_from_cluster rs-virt-config "$OBS_NAMESPACE" || true)
     fi
     if [[ "$E2E_CAPTURED_NS_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_NS_PLACEMENT=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_NS_PLACEMENT_SET=true
+        if E2E_CAPTURED_NS_PLACEMENT=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_NS_PLACEMENT_SET=true
+        fi
     fi
     if [[ "$E2E_CAPTURED_VIRT_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_VIRT_PLACEMENT=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_VIRT_PLACEMENT_SET=true
+        if E2E_CAPTURED_VIRT_PLACEMENT=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_VIRT_PLACEMENT_SET=true
+        fi
     fi
     if [[ -z "$E2E_CAPTURED_WL_RULE_CONFIG" ]] && resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
         E2E_CAPTURED_WL_RULE_CONFIG=$(rs_rule_config_from_cluster "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true)
@@ -2051,14 +2059,16 @@ capture_rs_rule_configs() {
         E2E_CAPTURED_POD_RULE_CONFIG=$(rs_rule_config_from_cluster "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true)
     fi
     if [[ "$E2E_CAPTURED_WL_PLACEMENT_SET" == "false" ]] && resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_WL_PLACEMENT=$(get_resource_field configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_WL_PLACEMENT_SET=true
+        if E2E_CAPTURED_WL_PLACEMENT=$(get_resource_field configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_WL_PLACEMENT_SET=true
+        fi
     fi
     if [[ "$E2E_CAPTURED_POD_PLACEMENT_SET" == "false" ]] && resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_POD_PLACEMENT=$(get_resource_field configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_POD_PLACEMENT_SET=true
+        if E2E_CAPTURED_POD_PLACEMENT=$(get_resource_field configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_POD_PLACEMENT_SET=true
+        fi
     fi
 }
 
@@ -5482,6 +5492,15 @@ phase_9f() {
 # Phase 9g: Workload and pod are independent of namespace and virtualization
 # =============================================================================
 
+# Wait until every OpenShift cluster renders the four right-sizing rules.
+wait_for_rendered_rs_rules() {
+    local wait_rule
+    for wait_rule in acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules \
+        "$RS_WORKLOAD_PROMETHEUSRULE" "$RS_POD_PROMETHEUSRULE"; do
+        wait_until 120 5 "$wait_rule rendered" manifestwork_contains "$wait_rule" || true
+    done
+}
+
 # assert_rendered_rule <present|absent> <rule-name>
 # A failed ManifestWork read counts as an error, not as absence.
 assert_rendered_rule() {
@@ -5539,8 +5558,7 @@ phase_9g() {
         resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap" \
         resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
-    wait_until 120 5 "baseline PrometheusRules" \
-        manifestwork_contains "$RS_WORKLOAD_PROMETHEUSRULE" || true
+    wait_for_rendered_rs_rules
     assert_rendered_rule present acm-rs-namespace-prometheus-rules || ((errors++)) || true
     assert_rendered_rule present acm-rs-virt-prometheus-rules || ((errors++)) || true
     assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
@@ -5599,10 +5617,11 @@ phase_9g() {
 
     log_substep "Re-enabling namespace, virtualization, workload, and pod"
     patch_rs_features true true true true || ((errors++)) || true
-    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap restoration" \
-        resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
-    wait_until 120 5 "pod PrometheusRule restored" \
-        manifestwork_contains "$RS_POD_PROMETHEUSRULE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace configmap restoration" \
+        resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "virt configmap restoration" \
+        resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || true
+    wait_for_rendered_rs_rules
     assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
     assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
     assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
@@ -7440,6 +7459,32 @@ phase_20p() {
     else
         log_error "  pod simple-cpu-workload: no positive acm_rs:pod:cpu_request series"
         errors=$((errors + 1))
+    fi
+
+    log_substep "Checking ideal-range pod request, usage, and recommendation"
+    local selector request usage recommendation pct expected
+    selector="cluster=\"$cluster\",namespace=\"$RS_NS_IDEAL_NS\",workload=\"ideal-range\",workload_type=\"Deployment\""
+    request=$(thanos_query_metric "acm_rs:pod:cpu_request" "$selector")
+    usage=$(thanos_query_metric "acm_rs:pod:cpu_usage" "$selector")
+    recommendation=$(thanos_query_metric "acm_rs:pod:cpu_recommendation" "$selector")
+    pct=$(rs_recommendation_percentage "$RS_POD_CONFIGMAP")
+    if [[ -z "$request" ]] || ! awk -v v="$request" 'BEGIN { exit !(v > 0.04 && v < 0.06) }'; then
+        log_error "  ideal-range pod cpu_request is ${request:-missing}, expected about 0.05"
+        errors=$((errors + 1))
+    else
+        log_success "  ideal-range pod cpu_request = $request"
+    fi
+    if [[ -z "$usage" || -z "$recommendation" ]] || ! awk -v u="$usage" -v r="$recommendation" 'BEGIN { exit !(u > 0 && r > 0) }'; then
+        log_error "  ideal-range pod usage or recommendation is missing or zero"
+        errors=$((errors + 1))
+    else
+        expected=$(awk -v u="$usage" -v p="$pct" 'BEGIN { printf "%.6f", u * p / 100 }')
+        if awk -v r="$recommendation" -v e="$expected" 'BEGIN { d = r - e; if (d < 0) d = -d; exit !(e > 0 && d / e <= 0.35) }'; then
+            log_success "  ideal-range pod cpu_recommendation $recommendation is close to usage $usage * ${pct}%"
+        else
+            log_error "  ideal-range pod cpu_recommendation $recommendation is not close to $expected"
+            errors=$((errors + 1))
+        fi
     fi
 
     stop_thanos_port_forward

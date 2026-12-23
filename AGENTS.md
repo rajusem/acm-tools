@@ -44,9 +44,9 @@ All scripts live in `bin/` and source `lib/common.sh`. Run any script with `--he
 | `upgrade-acm` | Upgrade ACM/MCE via OLM; `list-channels`, `apply-mce-catalog`, `fix-mce` for stable-5.0 |
 | `setup-observability` | Install/uninstall MCO, object storage, and observability pipeline |
 | `image-override` | Build, push, and apply custom MCO/MCOA images from local repos |
-| `rs-e2e` | End-to-end right-sizing validation (40 phase entries, including configurable evaluation intervals, percentile profiles, MCO/MCOA modes, non-OpenShift vendor simulation, and data-plane) |
+| `rs-e2e` | End-to-end right-sizing validation (namespace, virtualization, workload, pod; evaluation intervals; percentile profiles; non-OpenShift vendor simulation; MCO/MCOA; data-plane) |
 | `rs-status` | Dashboard showing right-sizing state (mode, ConfigMaps, ADC, policies) |
-| `rs-mode-switch` | Switch between MCO and MCOA right-sizing modes |
+| `rs-mode-switch` | Switch MCO/MCOA modes; enable or disable namespace, virtualization, workload, and pod |
 | `rs-collect-must-gather` | Collect diagnostic data for right-sizing issues |
 | `cluster-diagnose` | Automated cluster health diagnostic (16 checks, issues + fix commands) |
 | `add-managed-cluster` | Import/re-import managed clusters (klusterlet cleanup, pull secret sync) |

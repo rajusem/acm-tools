@@ -17,8 +17,8 @@
 #   1    Baseline resource verification
 #   2a   Disable namespace RS only
 #   2b   Swap features (ns on, virt off)
-#   2c   Disable both features
-#   2d   Re-enable both features
+#   2c   Disable all RS features
+#   2d   Re-enable all RS features
 #   3    Spoke PrometheusRule validation
 #   4    ConfigMap propagation (MCO)
 #   4a   ConfigMap coexistence (MCO+MCOA)
@@ -30,16 +30,17 @@
 #   8    Placement filter              (--mode-switch)
 #   9a   Disable namespace RS (MCOA)   (--mode-switch)
 #   9b   Swap features (MCOA)          (--mode-switch)
-#   9c   Disable both (MCOA)           (--mode-switch)
-#   9d   Re-enable both (MCOA)         (--mode-switch)
+#   9c   Disable all RS features (MCOA) (--mode-switch)
+#   9d   Re-enable all RS features (MCOA) (--mode-switch)
 #   9e   NamespaceBinding change (MCOA) (--mode-switch)
 #   9f   Non-OpenShift vendor (MCOA)   (ACM 5.0+ only; ACM-48483, ACM-48626)
+#   9g   Workload/pod toggle (MCOA)    (CRD must have the fields)
 #   10a  ConfigMap propagation (MCOA)  (--mode-switch)
 #   10b  Evaluation interval propagation (MCOA)
 #   10c  Evaluation interval validation/write-back (MCOA)
 #   10d  Evaluation interval defaults/no-backfill (MCOA)
 #   10p  Percentile profiles (explicit opt-in; not selected by --phases 10)
-#   --phases 9 selects 9a-9f; --phases 10 selects 10a-10d; --release 5.1 defaults to 10b-10d.
+#   --phases 9 selects 9a-9g; --phases 10 selects 10a-10d; --release 5.1 defaults to 10b-10d.
 #   4 and 10a-10d and 10p need yq v4; 10b-10d also need ACM 5.1+ (or --release 5.1).
 #   10p also needs ACM 5.0+ MCOA (or --release 5.0 on an older hub).
 #
@@ -52,6 +53,8 @@
 #   18   Deploy VM workloads to spoke
 #   19   Metrics collection wait (~20 min)
 #   20   Namespace metrics validation (Thanos)
+#   20w  Workload metrics validation (Thanos)
+#   20p  Pod metrics validation (Thanos)
 #   21   VM metrics validation (Thanos)
 #   21a  VM dashboard query consistency (Thanos)
 #   21b  Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623)
@@ -114,6 +117,14 @@ E2E_CAPTURED_VIRT_PLACEMENT_SET=false
 E2E_CAPTURED_FEATURES_SET=false
 E2E_CAPTURED_NS_FEATURE=""
 E2E_CAPTURED_VIRT_FEATURE=""
+E2E_CAPTURED_WL_FEATURE=""
+E2E_CAPTURED_POD_FEATURE=""
+E2E_CAPTURED_WL_RULE_CONFIG=""
+E2E_CAPTURED_POD_RULE_CONFIG=""
+E2E_CAPTURED_WL_PLACEMENT=""
+E2E_CAPTURED_POD_PLACEMENT=""
+E2E_CAPTURED_WL_PLACEMENT_SET=false
+E2E_CAPTURED_POD_PLACEMENT_SET=false
 
 RESULT_IDS=()
 RESULT_NAMES=()
@@ -140,7 +151,7 @@ Usage: $(basename "$0") [options] [mco|mcoa]
 Options:
   --skip-uninstall       Skip destructive phases (13-16)
   --mode-switch          Include phases 5-12, 15-16 (mode switching tests)
-  --data-plane           Include phases 17-22 (data-plane validation)
+  --data-plane           Include phases 17-22 (namespace, workload, pod, and VM metrics)
   --skip-vm              Skip VM workload phases (18, 21, 21a, 21b)
   --no-metrics-wait      Skip the metrics collection wait (phase 19)
   --build mco|mcoa|both  Build, push, and apply custom images before tests
@@ -186,14 +197,14 @@ apply_release_phase_defaults() {
         # An explicit --release 5.1 is an opt-in for just the interval tests.
         SELECTED_PHASES="10b,10c,10d"
     elif release_is_50; then
-        SELECTED_PHASES="0,0a,1,9a,9b,9c,9d,9e,9f,10a,10b,10c,10d"
+        SELECTED_PHASES="0,0a,1,9a,9b,9c,9d,9e,9f,9g,10a,10b,10c,10d"
     elif release_is_216; then
         SELECTED_PHASES="$( [[ "$SKIP_UNINSTALL" == "true" ]] && \
             echo "0,1,2a,2b,2c,2d,2e,3,4" || \
             echo "0,1,2a,2b,2c,2d,2e,3,4,13" )"
     else  # 2.17 — existing behavior
         if [[ "$SKIP_UNINSTALL" == "true" && "$MODE_SWITCH" == "true" ]]; then
-            SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a,5,6,7,8,9a,9b,9c,9d,9e,10a,11,12"
+            SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a,5,6,7,8,9a,9b,9c,9d,9e,9g,10a,11,12"
         elif [[ "$SKIP_UNINSTALL" == "true" ]]; then
             SELECTED_PHASES="0,1,2a,2b,2c,2d,2e,3,4a"
         elif [[ "$MODE_SWITCH" == "false" ]]; then
@@ -425,10 +436,58 @@ adc_mco_mode() {
 # --- Perses Dashboard Constants ---
 RS_NS_DASHBOARD="acm-rs-namespace-overview"
 RS_VM_DASHBOARDS=("acm-rightsizing-openshift-virtualization" "acm-rightsizing-vm-overestimation" "acm-rightsizing-vm-underestimation")
+# Workload and pod names also live in lib/common.sh (RS_WORKLOAD_DASHBOARDS, RS_POD_DASHBOARDS).
 TIMEOUT_PERSES_DASHBOARD="${TIMEOUT_PERSES_DASHBOARD:-300}"
 
+# Returns: 0 present; 1 absent; 2 the read failed.
+# A missing PersesDashboard CRD is absence: oc exits 1 for that even with
+# --ignore-not-found. Phase 4a runs in MCO mode, where the CRD is often not
+# installed yet.
 perses_dashboard_exists() {
-    $KUBE_CLI get persesdashboard "$1" -n "$ANALYTICS_NAMESPACE" &>/dev/null
+    local out rc=0
+    out=$($KUBE_CLI get persesdashboard "$1" -n "$ANALYTICS_NAMESPACE" \
+        --ignore-not-found -o name --request-timeout=20s 2>/dev/null) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        out=$($KUBE_CLI get crd persesdashboards.perses.dev --ignore-not-found -o name \
+            --request-timeout=20s 2>/dev/null) || return 2
+        [[ -z "$out" ]] && return 1
+        return 2
+    fi
+    [[ -n "$out" ]]
+}
+
+# _check_dashboard_set <true|false> <reason-when-missing> <dashboard...>
+# A failed dashboard read is an error, not an absence.
+_check_dashboard_set() {
+    local enabled="$1" reason="$2"
+    shift 2
+    local db present rc
+    for db in "$@"; do
+        rc=0
+        perses_dashboard_exists "$db" || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            log_error "  persesdashboard/$db could not be read"
+            RS_DASH_ERRORS=$((RS_DASH_ERRORS + 1))
+            continue
+        fi
+        present=false
+        [[ $rc -eq 0 ]] && present=true
+        if [[ "$enabled" == "true" ]]; then
+            if [[ "$present" == "true" ]]; then
+                log_success "  persesdashboard/$db exists"
+            else
+                log_error "  persesdashboard/$db NOT FOUND"
+                RS_DASH_ERRORS=$((RS_DASH_ERRORS + 1))
+            fi
+        else
+            if [[ "$present" == "true" ]]; then
+                log_error "  persesdashboard/$db still EXISTS ($reason)"
+                RS_DASH_ERRORS=$((RS_DASH_ERRORS + 1))
+            else
+                log_success "  persesdashboard/$db absent ($reason)"
+            fi
+        fi
+    done
 }
 
 # Last UIPlugin CRD / instance read by uiplugin_crd_read and uiplugin_read.
@@ -611,13 +670,16 @@ verify_uiplugin_acm_config() {
 # verify_uiplugin_acm_config), then each RS PersesDashboard present or absent to
 # match the features. With --skip-perses-check only the UIPlugin check runs.
 # Args: ns_enabled, virt_enabled ("true"/"false") — the features just set.
-# Globals: reads CURRENT_MODE and SKIP_PERSES_CHECK; sets CAPTURED_COO_VERSION
-#   and CAPTURED_PERSES_IMAGE on first use. Changes nothing on the cluster.
+#   Optional workload and pod flags are checked only when the caller passes them.
+# Globals: reads CURRENT_MODE and SKIP_PERSES_CHECK; sets CAPTURED_COO_VERSION,
+#   CAPTURED_PERSES_IMAGE and RS_DASH_ERRORS. Changes nothing on the cluster.
 # Returns: 0 pass (or MCO mode, where MCOA renders no dashboards); otherwise
 #   the number of failed checks (1 when COO never became ready).
 verify_perses_dashboards() {
     local ns_enabled="$1" virt_enabled="$2"
+    local wl_enabled="${3:-}" pod_enabled="${4:-}"
     local errors=0 uiplugin_errors=0
+    RS_DASH_ERRORS=0
 
     if [[ "$CURRENT_MODE" != "mcoa" ]]; then
         return 0
@@ -674,42 +736,35 @@ verify_perses_dashboards() {
         wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "virt dashboard deletion" \
             not_resource_exists persesdashboard "${RS_VM_DASHBOARDS[0]}" "$ANALYTICS_NAMESPACE" || true
     fi
-
-    if [[ "$ns_enabled" == "true" ]]; then
-        if perses_dashboard_exists "$RS_NS_DASHBOARD"; then
-            log_success "  persesdashboard/$RS_NS_DASHBOARD exists"
+    if [[ -n "$wl_enabled" ]]; then
+        if [[ "$wl_enabled" == "true" ]]; then
+            wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "workload RS dashboard" \
+                perses_dashboard_exists "${RS_WORKLOAD_DASHBOARDS[0]}" || true
         else
-            log_error "  persesdashboard/$RS_NS_DASHBOARD NOT FOUND"
-            ((errors++)) || true
+            wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "workload dashboard deletion" \
+                not_resource_exists persesdashboard "${RS_WORKLOAD_DASHBOARDS[0]}" "$ANALYTICS_NAMESPACE" || true
         fi
-    else
-        if perses_dashboard_exists "$RS_NS_DASHBOARD"; then
-            log_error "  persesdashboard/$RS_NS_DASHBOARD still EXISTS (namespace RS disabled)"
-            ((errors++)) || true
+    fi
+    if [[ -n "$pod_enabled" ]]; then
+        if [[ "$pod_enabled" == "true" ]]; then
+            wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "pod RS dashboard" \
+                perses_dashboard_exists "${RS_POD_DASHBOARDS[0]}" || true
         else
-            log_success "  persesdashboard/$RS_NS_DASHBOARD absent (namespace RS disabled)"
+            wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "pod dashboard deletion" \
+                not_resource_exists persesdashboard "${RS_POD_DASHBOARDS[0]}" "$ANALYTICS_NAMESPACE" || true
         fi
     fi
 
-    for db in "${RS_VM_DASHBOARDS[@]}"; do
-        if [[ "$virt_enabled" == "true" ]]; then
-            if perses_dashboard_exists "$db"; then
-                log_success "  persesdashboard/$db exists"
-            else
-                log_error "  persesdashboard/$db NOT FOUND"
-                ((errors++)) || true
-            fi
-        else
-            if perses_dashboard_exists "$db"; then
-                log_error "  persesdashboard/$db still EXISTS (virt RS disabled)"
-                ((errors++)) || true
-            else
-                log_success "  persesdashboard/$db absent (virt RS disabled)"
-            fi
-        fi
-    done
+    _check_dashboard_set "$ns_enabled" "namespace RS disabled" "$RS_NS_DASHBOARD"
+    _check_dashboard_set "$virt_enabled" "virt RS disabled" "${RS_VM_DASHBOARDS[@]}"
+    if [[ -n "$wl_enabled" ]]; then
+        _check_dashboard_set "$wl_enabled" "workload RS disabled" "${RS_WORKLOAD_DASHBOARDS[@]}"
+    fi
+    if [[ -n "$pod_enabled" ]]; then
+        _check_dashboard_set "$pod_enabled" "pod RS disabled" "${RS_POD_DASHBOARDS[@]}"
+    fi
 
-    return $errors
+    return $((errors + RS_DASH_ERRORS))
 }
 
 verify_no_perses_dashboards() {
@@ -724,15 +779,24 @@ verify_no_perses_dashboards() {
 
     log_substep "Checking RS Perses dashboards absent"
 
-    for db in "$RS_NS_DASHBOARD" "${RS_VM_DASHBOARDS[@]}"; do
-        if perses_dashboard_exists "$db"; then
+    local -a all_rs_dashboards=("$RS_NS_DASHBOARD" "${RS_VM_DASHBOARDS[@]}" "${RS_WORKLOAD_DASHBOARDS[@]}" "${RS_POD_DASHBOARDS[@]}")
+    local db rc
+    for db in "${all_rs_dashboards[@]}"; do
+        rc=0
+        perses_dashboard_exists "$db" || rc=$?
+        if [[ $rc -eq 0 ]]; then
             wait_until "$TIMEOUT_PERSES_DASHBOARD" 5 "$db deletion" \
                 not_resource_exists persesdashboard "$db" "$ANALYTICS_NAMESPACE" || true
         fi
     done
 
-    for db in "$RS_NS_DASHBOARD" "${RS_VM_DASHBOARDS[@]}"; do
-        if perses_dashboard_exists "$db"; then
+    for db in "${all_rs_dashboards[@]}"; do
+        rc=0
+        perses_dashboard_exists "$db" || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            log_error "  persesdashboard/$db could not be read"
+            ((errors++)) || true
+        elif [[ $rc -eq 0 ]]; then
             log_error "  persesdashboard/$db still EXISTS"
             ((errors++)) || true
         else
@@ -778,22 +842,128 @@ policy_contains() {
     $KUBE_CLI get policy "$name" -n "$namespace" -o json 2>/dev/null | grep "$pattern" >/dev/null 2>&1
 }
 
-mw_has_rs_prometheusrules() {
-    manifestwork_contains "acm-rs"
+# Rendered PrometheusRule state across every OpenShift ManagedCluster.
+# Probe fields in spec.manifestConfigs are ignored: only spec.workload.manifests
+# counts. A failed read is not treated as absence.
+# Args: match kind (name|expr|any), then the rule name or pattern.
+# Returns: 0 every OpenShift cluster has the match; 1 the read succeeded and at
+#   least one OpenShift cluster lacks it; 2 a read failed or no OpenShift
+#   cluster was found.
+mw_rendered_match_state() {
+    local kind="$1" pattern="$2" rule_name="${3:-}"
+    local ocp_names mc mw_names mw mw_json matched found_cluster=false missing=false jq_rc
+    if ! ocp_names=$(mc_openshift_names); then
+        return 2
+    fi
+    [[ -n "$ocp_names" ]] || return 2
+    while IFS= read -r mc; do
+        [[ -n "$mc" ]] || continue
+        found_cluster=true
+        if ! mw_names=$($KUBE_CLI get manifestwork -n "$mc" -o name --request-timeout=20s 2>/dev/null); then
+            return 2
+        fi
+        matched=false
+        while IFS= read -r mw; do
+            [[ -n "$mw" ]] || continue
+            if ! mw_json=$($KUBE_CLI get "$mw" -n "$mc" -o json --request-timeout=20s 2>/dev/null); then
+                return 2
+            fi
+            [[ -n "$mw_json" ]] || continue
+            jq_rc=0
+            case "$kind" in
+                name)
+                    jq -e --arg r "$pattern" \
+                        'any(.spec.workload.manifests[]?; .kind=="PrometheusRule" and .metadata.name==$r)' \
+                        <<< "$mw_json" >/dev/null 2>&1 || jq_rc=$?
+                    ;;
+                expr)
+                    jq -e --arg rule "$rule_name" --arg pat "$pattern" \
+                        '[.spec.workload.manifests[]?
+                          | select(.kind=="PrometheusRule" and .metadata.name==$rule)
+                          | .spec.groups[]?.rules[]?.expr
+                          | select(test($pat))] | length > 0' \
+                        <<< "$mw_json" >/dev/null 2>&1 || jq_rc=$?
+                    ;;
+                any)
+                    jq -e --arg pat "$pattern" \
+                        'any(.spec.workload.manifests[]?;
+                             .kind=="PrometheusRule" and ((.metadata.name // "") | test($pat)))' \
+                        <<< "$mw_json" >/dev/null 2>&1 || jq_rc=$?
+                    ;;
+            esac
+            if [[ $jq_rc -eq 0 ]]; then
+                matched=true
+            elif [[ $jq_rc -ne 1 ]]; then
+                return 2
+            fi
+            [[ "$matched" == "true" ]] && break
+        done < <(grep "$MCOA_MW_PATTERN" <<< "$mw_names" || true)
+        [[ "$matched" == "true" ]] || missing=true
+    done <<< "$ocp_names"
+    [[ "$found_cluster" == "true" ]] || return 2
+    [[ "$missing" == "true" ]] && return 1
+    return 0
 }
 
-manifestwork_contains() {
-    local pattern="$1"
-    local mc_list
-    mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
-    for mc in $mc_list; do
-        for mw in $($KUBE_CLI get manifestwork -n "$mc" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
-            if $KUBE_CLI get "$mw" -n "$mc" -o json 2>/dev/null | grep "$pattern" >/dev/null 2>&1; then
-                return 0
+# Returns: 0 the named rule is absent from every OpenShift cluster; 1 at least
+# one OpenShift cluster still renders it; 2 a read failed.
+mw_rendered_rule_absent() {
+    local rule="$1"
+    local ocp_names mc mw_names mw mw_json found_cluster=false present=false jq_rc
+    if ! ocp_names=$(mc_openshift_names); then
+        return 2
+    fi
+    [[ -n "$ocp_names" ]] || return 2
+    while IFS= read -r mc; do
+        [[ -n "$mc" ]] || continue
+        found_cluster=true
+        if ! mw_names=$($KUBE_CLI get manifestwork -n "$mc" -o name --request-timeout=20s 2>/dev/null); then
+            return 2
+        fi
+        while IFS= read -r mw; do
+            [[ -n "$mw" ]] || continue
+            if ! mw_json=$($KUBE_CLI get "$mw" -n "$mc" -o json --request-timeout=20s 2>/dev/null); then
+                return 2
             fi
-        done
-    done
-    return 1
+            [[ -n "$mw_json" ]] || continue
+            jq_rc=0
+            jq -e --arg r "$rule" \
+                'any(.spec.workload.manifests[]?; .kind=="PrometheusRule" and .metadata.name==$r)' \
+                <<< "$mw_json" >/dev/null 2>&1 || jq_rc=$?
+            if [[ $jq_rc -eq 0 ]]; then
+                present=true
+                break
+            elif [[ $jq_rc -ne 1 ]]; then
+                return 2
+            fi
+        done < <(grep "$MCOA_MW_PATTERN" <<< "$mw_names" || true)
+        [[ "$present" == "true" ]] && return 1
+    done <<< "$ocp_names"
+    [[ "$found_cluster" == "true" ]] || return 2
+    return 0
+}
+
+mw_has_rs_prometheusrules() {
+    mw_rendered_match_state any "acm-rs"
+}
+
+# Returns: 0 the rendered rule is absent on every OpenShift cluster; 1 it is
+# still present or a read failed.
+mw_lacks_rule() {
+    local rc=0
+    mw_rendered_rule_absent "$1" || rc=$?
+    [[ $rc -eq 0 ]]
+}
+
+# mw_rule_expr_has <prometheusrule-name> <expr-regex>
+# Returns: 0 every OpenShift cluster renders the expression; non-zero otherwise.
+mw_rule_expr_has() {
+    mw_rendered_match_state expr "$2" "$1"
+}
+
+# True when every OpenShift cluster renders a PrometheusRule with this name.
+manifestwork_contains() {
+    mw_rendered_match_state name "$1"
 }
 
 # Cached result of rs_eval_interval_probe: unknown (not probed yet), yes or no.
@@ -1637,20 +1807,114 @@ get_current_mode() {
     [[ -n "$annotation" ]] && echo "mcoa" || echo "mco"
 }
 
+# patch_rs_features <ns> <virt> [workload] [pod]
+# Omitted workload/pod arguments are left unchanged. Pass them when the test
+# must pin those flags. They are skipped on CRDs that do not have the fields.
 patch_rs_features() {
     local ns_enabled="$1" virt_enabled="$2"
-    kube_retry $KUBE_CLI patch mco "$MCO_NAME" --type=merge -p "{
-        \"spec\": {
-            \"capabilities\": {
-                \"platform\": {
-                    \"analytics\": {
-                        \"namespaceRightSizingRecommendation\": {\"enabled\": $ns_enabled},
-                        \"virtualizationRightSizingRecommendation\": {\"enabled\": $virt_enabled}
-                    }
-                }
-            }
-        }
-    }"
+    local args=("namespace=$ns_enabled" "virtualization=$virt_enabled")
+    if [[ -n "${3:-}" && -n "${4:-}" ]]; then
+        local support_rc=0
+        workload_pod_rs_supported || support_rc=$?
+        if [[ $support_rc -eq 2 ]]; then
+            log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+            return 1
+        fi
+        if [[ $support_rc -eq 0 ]]; then
+            args+=("workload=$3" "pod=$4")
+        fi
+    fi
+    patch_mco_analytics_flags "${args[@]}"
+}
+
+# patch_rs_baseline turns namespace and virtualization on, and workload and pod
+# on when the CRD supports them. Use this for "all features enabled".
+patch_rs_baseline() {
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        patch_rs_features true true true true
+    else
+        patch_rs_features true true
+    fi
+}
+
+# patch_rs_all_off turns every known right-sizing feature off.
+patch_rs_all_off() {
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        patch_rs_features false false false false
+    else
+        patch_rs_features false false
+    fi
+}
+
+# wl_pod_support_state
+# Returns: 0 the CRD has workload and pod fields; 1 it does not; 2 the CRD
+# could not be read. Unknown is logged so the caller can fail the phase.
+wl_pod_support_state() {
+    local rc=0
+    workload_pod_rs_supported || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "  Could not tell whether this MCO CRD has workload and pod right-sizing"
+    fi
+    return "$rc"
+}
+
+# patch_rs_ns_virt toggles namespace and virtualization and, when supported,
+# leaves workload and pod enabled so those resources stay in place.
+patch_rs_ns_virt() {
+    local ns="$1" virt="$2" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        patch_rs_features "$ns" "$virt" true true
+    else
+        patch_rs_features "$ns" "$virt"
+    fi
+}
+
+# verify_adc_flags / verify_perses_flags take namespace and virtualization,
+# plus optional workload and pod. The extra pair is checked only when the CRD
+# has those fields and the caller passed them.
+verify_adc_flags() {
+    local ns="$1" virt="$2" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "  Could not tell whether this MCO CRD has workload and pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 && -n "${3:-}" ]]; then
+        verify_adc_state "$ns" "$virt" "$3" "$4"
+    else
+        verify_adc_state "$ns" "$virt"
+    fi
+}
+
+verify_perses_flags() {
+    local ns="$1" virt="$2" support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        log_error "  Could not tell whether this MCO CRD has workload and pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 && -n "${3:-}" ]]; then
+        verify_perses_dashboards "$ns" "$virt" "$3" "$4"
+    else
+        verify_perses_dashboards "$ns" "$virt"
+    fi
 }
 
 # Capture the original right-sizing feature flags once per run, so
@@ -1664,6 +1928,18 @@ capture_rs_feature_state() {
         '{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || true)
     E2E_CAPTURED_VIRT_FEATURE=$(get_resource_field mco "$MCO_NAME" "" \
         '{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || true)
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        E2E_CAPTURED_WL_FEATURE=$(get_resource_field mco "$MCO_NAME" "" \
+            '{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' 2>/dev/null || true)
+        E2E_CAPTURED_POD_FEATURE=$(get_resource_field mco "$MCO_NAME" "" \
+            '{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' 2>/dev/null || true)
+        [[ "$E2E_CAPTURED_WL_FEATURE" =~ ^(true|false)$ && "$E2E_CAPTURED_POD_FEATURE" =~ ^(true|false)$ ]] || return 1
+    fi
     if [[ "$E2E_CAPTURED_NS_FEATURE" =~ ^(true|false)$ && "$E2E_CAPTURED_VIRT_FEATURE" =~ ^(true|false)$ ]]; then
         E2E_CAPTURED_FEATURES_SET=true
         return 0
@@ -1765,14 +2041,34 @@ capture_rs_rule_configs() {
         E2E_CAPTURED_VIRT_RULE_CONFIG=$(rs_rule_config_from_cluster rs-virt-config "$OBS_NAMESPACE" || true)
     fi
     if [[ "$E2E_CAPTURED_NS_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_NS_PLACEMENT=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_NS_PLACEMENT_SET=true
+        if E2E_CAPTURED_NS_PLACEMENT=$(get_resource_field configmap rs-namespace-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_NS_PLACEMENT_SET=true
+        fi
     fi
     if [[ "$E2E_CAPTURED_VIRT_PLACEMENT_SET" == "false" ]] && resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
-        E2E_CAPTURED_VIRT_PLACEMENT=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
-            '{.data.placementConfiguration}' 2>/dev/null || true)
-        E2E_CAPTURED_VIRT_PLACEMENT_SET=true
+        if E2E_CAPTURED_VIRT_PLACEMENT=$(get_resource_field configmap rs-virt-config "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_VIRT_PLACEMENT_SET=true
+        fi
+    fi
+    if [[ -z "$E2E_CAPTURED_WL_RULE_CONFIG" ]] && resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_WL_RULE_CONFIG=$(rs_rule_config_from_cluster "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true)
+    fi
+    if [[ -z "$E2E_CAPTURED_POD_RULE_CONFIG" ]] && resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"; then
+        E2E_CAPTURED_POD_RULE_CONFIG=$(rs_rule_config_from_cluster "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true)
+    fi
+    if [[ "$E2E_CAPTURED_WL_PLACEMENT_SET" == "false" ]] && resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
+        if E2E_CAPTURED_WL_PLACEMENT=$(get_resource_field configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_WL_PLACEMENT_SET=true
+        fi
+    fi
+    if [[ "$E2E_CAPTURED_POD_PLACEMENT_SET" == "false" ]] && resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"; then
+        if E2E_CAPTURED_POD_PLACEMENT=$(get_resource_field configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" \
+            '{.data.placementConfiguration}'); then
+            E2E_CAPTURED_POD_PLACEMENT_SET=true
+        fi
     fi
 }
 
@@ -1784,16 +2080,29 @@ capture_rs_rule_configs() {
 # Returns: 0 restored or nothing captured; 1 a restore failed (logged).
 restore_captured_rs_configs() {
     local cm rule_config placement placement_set rc=0
-    for cm in rs-namespace-config rs-virt-config; do
-        if [[ "$cm" == "rs-namespace-config" ]]; then
-            rule_config="${E2E_CAPTURED_NS_RULE_CONFIG:-}"
-            placement="${E2E_CAPTURED_NS_PLACEMENT:-}"
-            placement_set="${E2E_CAPTURED_NS_PLACEMENT_SET:-false}"
-        else
-            rule_config="${E2E_CAPTURED_VIRT_RULE_CONFIG:-}"
-            placement="${E2E_CAPTURED_VIRT_PLACEMENT:-}"
-            placement_set="${E2E_CAPTURED_VIRT_PLACEMENT_SET:-false}"
-        fi
+    for cm in rs-namespace-config rs-virt-config "$RS_WORKLOAD_CONFIGMAP" "$RS_POD_CONFIGMAP"; do
+        case "$cm" in
+            rs-namespace-config)
+                rule_config="${E2E_CAPTURED_NS_RULE_CONFIG:-}"
+                placement="${E2E_CAPTURED_NS_PLACEMENT:-}"
+                placement_set="${E2E_CAPTURED_NS_PLACEMENT_SET:-false}"
+                ;;
+            rs-virt-config)
+                rule_config="${E2E_CAPTURED_VIRT_RULE_CONFIG:-}"
+                placement="${E2E_CAPTURED_VIRT_PLACEMENT:-}"
+                placement_set="${E2E_CAPTURED_VIRT_PLACEMENT_SET:-false}"
+                ;;
+            "$RS_WORKLOAD_CONFIGMAP")
+                rule_config="${E2E_CAPTURED_WL_RULE_CONFIG:-}"
+                placement="${E2E_CAPTURED_WL_PLACEMENT:-}"
+                placement_set="${E2E_CAPTURED_WL_PLACEMENT_SET:-false}"
+                ;;
+            *)
+                rule_config="${E2E_CAPTURED_POD_RULE_CONFIG:-}"
+                placement="${E2E_CAPTURED_POD_PLACEMENT:-}"
+                placement_set="${E2E_CAPTURED_POD_PLACEMENT_SET:-false}"
+                ;;
+        esac
         [[ -n "$rule_config" || "$placement_set" == "true" ]] || continue
         resource_exists configmap "$cm" "${OBS_NAMESPACE:-}" || continue
         if ! restore_rs_rule_config "$cm" "$rule_config" >/dev/null 2>&1; then
@@ -1826,13 +2135,19 @@ restore_captured_rs_configs() {
 restore_captured_rs_state() {
     local cm enabled
     if [[ "${E2E_CAPTURED_FEATURES_SET:-false}" == "true" ]] && resource_exists mco "$MCO_NAME"; then
-        if patch_rs_features "$E2E_CAPTURED_NS_FEATURE" "$E2E_CAPTURED_VIRT_FEATURE" >/dev/null 2>&1; then
-            for cm in rs-namespace-config rs-virt-config; do
-                if [[ "$cm" == "rs-namespace-config" ]]; then
-                    enabled="$E2E_CAPTURED_NS_FEATURE"
-                else
-                    enabled="$E2E_CAPTURED_VIRT_FEATURE"
-                fi
+        local restore_args=("$E2E_CAPTURED_NS_FEATURE" "$E2E_CAPTURED_VIRT_FEATURE")
+        if [[ "$E2E_CAPTURED_WL_FEATURE" =~ ^(true|false)$ && "$E2E_CAPTURED_POD_FEATURE" =~ ^(true|false)$ ]]; then
+            restore_args+=("$E2E_CAPTURED_WL_FEATURE" "$E2E_CAPTURED_POD_FEATURE")
+        fi
+        if patch_rs_features "${restore_args[@]}" >/dev/null 2>&1; then
+            for cm in rs-namespace-config rs-virt-config "$RS_WORKLOAD_CONFIGMAP" "$RS_POD_CONFIGMAP"; do
+                case "$cm" in
+                    rs-namespace-config) enabled="$E2E_CAPTURED_NS_FEATURE" ;;
+                    rs-virt-config) enabled="$E2E_CAPTURED_VIRT_FEATURE" ;;
+                    "$RS_WORKLOAD_CONFIGMAP") enabled="$E2E_CAPTURED_WL_FEATURE" ;;
+                    *) enabled="$E2E_CAPTURED_POD_FEATURE" ;;
+                esac
+                [[ "$enabled" =~ ^(true|false)$ ]] || continue
                 [[ "$enabled" == "true" ]] || continue
                 resource_exists configmap "$cm" "${OBS_NAMESPACE:-}" && continue
                 wait_until "$TIMEOUT_E2E_RECONCILE" 5 "Recreating $cm for cleanup" \
@@ -1937,6 +2252,7 @@ ensure_mco_installed() {
 
 verify_adc_state() {
     local expected_ns="$1" expected_virt="$2"
+    local expected_wl="${3:-}" expected_pod="${4:-}"
     local errors=0
     # Fall back to get_current_mode() so this function works when run in isolation
     # (CURRENT_MODE is "" if no prior ensure_mode call set it in this process)
@@ -1947,6 +2263,8 @@ verify_adc_state() {
     if [[ "$effective_mode" == "mco" ]]; then
         expected_ns="disabled"
         expected_virt="disabled"
+        [[ -n "$expected_wl" ]] && expected_wl="disabled"
+        [[ -n "$expected_pod" ]] && expected_pod="disabled"
     fi
 
     local adc_json
@@ -1957,8 +2275,10 @@ verify_adc_state() {
         if [[ "$effective_mode" == "mcoa" ]]; then
             # When both RS features are disabled, MCO tears down all MCOA resources
             # (condition: !MCOAEnabled && !RightSizingEnabled). ADC deletion is expected.
-            if [[ "$expected_ns" == "disabled" && "$expected_virt" == "disabled" ]]; then
-                log_info "  ADC not found (expected: both RS disabled — MCO cleaned up MCOA resources)"
+            if [[ "$expected_ns" == "disabled" && "$expected_virt" == "disabled" \
+                && ( -z "$expected_wl" || "$expected_wl" == "disabled" ) \
+                && ( -z "$expected_pod" || "$expected_pod" == "disabled" ) ]]; then
+                log_info "  ADC not found (expected: RS features disabled — MCO cleaned up MCOA resources)"
                 return 0
             fi
             log_error "  ADC not found (expected in MCOA mode)"
@@ -1988,6 +2308,32 @@ verify_adc_state() {
         ((errors++)) || true
     else
         log_success "  ADC virt RS: $actual_virt"
+    fi
+
+    if [[ -n "$expected_wl" ]]; then
+        local actual_wl
+        actual_wl=$(echo "$adc_json" | jq -r \
+            '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' \
+            2>/dev/null || echo "")
+        if [[ "$actual_wl" != "$expected_wl" ]]; then
+            log_error "  ADC workload RS: '$actual_wl' (expected '$expected_wl')"
+            ((errors++)) || true
+        else
+            log_success "  ADC workload RS: $actual_wl"
+        fi
+    fi
+
+    if [[ -n "$expected_pod" ]]; then
+        local actual_pod
+        actual_pod=$(echo "$adc_json" | jq -r \
+            '.spec.customizedVariables[]? | select(.name=="platformPodRightSizing") | .value' \
+            2>/dev/null || echo "")
+        if [[ "$actual_pod" != "$expected_pod" ]]; then
+            log_error "  ADC pod RS: '$actual_pod' (expected '$expected_pod')"
+            ((errors++)) || true
+        else
+            log_success "  ADC pod RS: $actual_pod"
+        fi
     fi
 
     return $errors
@@ -2032,10 +2378,17 @@ verify_adc_delegation() {
 # Returns: MW_PR_ERRORS (0 when every cluster met its expectation).
 count_mw_prometheusrules() {
     local expect_zero="${1:-false}"
+    # ignore_gpu=true leaves acm-rs-gpu-prometheus-rules out of the count.
+    # GPU stays enabled when namespace, virtualization, workload, and pod are off.
+    local ignore_gpu="${2:-false}"
     MW_PR_COUNT=0
     MW_PR_ERRORS=0
     MW_PR_MISSING=0
     local mc_list ocp_set ocp_names vendor_known=true
+    local name_filter='select(.metadata.name | test("acm-rs"))'
+    if [[ "$ignore_gpu" == "true" ]]; then
+        name_filter='select(.metadata.name | test("acm-rs")) | select(.metadata.name | test("acm-rs-gpu") | not)'
+    fi
     if ! mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
             --request-timeout=20s 2>/dev/null); then
         # Not an empty fleet: nothing was counted, so no expectation was met.
@@ -2090,8 +2443,7 @@ count_mw_prometheusrules() {
                 continue
             fi
             local c
-            if ! c=$(jq '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") |
-                    select(.metadata.name | test("acm-rs"))] | length' <<< "$mw_json" 2>/dev/null) ||
+            if ! c=$(jq "[.spec.workload.manifests[]? | select(.kind==\"PrometheusRule\") | ${name_filter}] | length" <<< "$mw_json" 2>/dev/null) ||
                     ! [[ "$c" =~ ^[0-9]+$ ]]; then
                 log_error "    $mc: could not parse $mw — its RS PrometheusRules not counted"
                 unread=true
@@ -2131,7 +2483,8 @@ count_mw_prometheusrules() {
 # Returns: 0 settled; 1 not yet.
 mw_prometheusrules_settled() {
     local expect_zero="${1:-false}"
-    count_mw_prometheusrules "$expect_zero" >/dev/null 2>&1 || return 1
+    local ignore_gpu="${2:-false}"
+    count_mw_prometheusrules "$expect_zero" "$ignore_gpu" >/dev/null 2>&1 || return 1
     [[ "$expect_zero" != "true" || $MW_PR_COUNT -eq 0 ]]
 }
 
@@ -2150,6 +2503,17 @@ verify_all_rs_resources_exist() {
 
     assert_exists configmap rs-namespace-config "$OBS_NAMESPACE" || ((errors++)) || true
     assert_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
+    # Workload and pod ConfigMaps are created by MCOA, not by the Policy controller.
+    if [[ "$mode" == "mcoa" ]]; then
+        local support_rc=0
+        wl_pod_support_state || support_rc=$?
+        if [[ $support_rc -eq 2 ]]; then
+            ((errors++)) || true
+        elif [[ $support_rc -eq 0 ]]; then
+            assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+            assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+        fi
+    fi
 
     if [[ "$mode" == "mcoa" ]]; then
         log_substep "Checking ManifestWork PrometheusRules"
@@ -2169,6 +2533,7 @@ verify_all_rs_resources_exist() {
 
 verify_all_rs_resources_deleted() {
     local mode="$1"
+    local ignore_gpu="${2:-false}"
     local errors=0
 
     if [[ "$mode" == "mco" || "$mode" == "uninstall" ]]; then
@@ -2178,6 +2543,16 @@ verify_all_rs_resources_deleted() {
 
     assert_not_exists configmap rs-namespace-config "$OBS_NAMESPACE" || ((errors++)) || true
     assert_not_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
+    if [[ "$mode" == "mcoa" || "$mode" == "uninstall" ]]; then
+        local support_rc=0
+        wl_pod_support_state || support_rc=$?
+        if [[ $support_rc -eq 2 ]]; then
+            ((errors++)) || true
+        elif [[ $support_rc -eq 0 ]]; then
+            assert_not_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+            assert_not_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+        fi
+    fi
 
     if [[ "$mode" == "mco" ]]; then
         assert_not_exists policy rs-prom-rules-policy "$GLOBAL_SET_NAMESPACE" || ((errors++)) || true
@@ -2188,9 +2563,12 @@ verify_all_rs_resources_deleted() {
 
     if [[ "$mode" == "mcoa" || "$mode" == "uninstall" ]]; then
         log_substep "Checking ManifestWork PrometheusRules"
+        if [[ "$ignore_gpu" == "true" ]]; then
+            log_info "  GPU PrometheusRules are not part of this check"
+        fi
         wait_until "$TIMEOUT_E2E_RECONCILE" 10 "ManifestWork PrometheusRules removal" \
-            mw_prometheusrules_settled true || true
-        count_mw_prometheusrules "true" || true
+            mw_prometheusrules_settled true "$ignore_gpu" || true
+        count_mw_prometheusrules "true" "$ignore_gpu" || true
         if [[ $MW_PR_COUNT -gt 0 ]]; then
             log_error "  ManifestWorks: $MW_PR_COUNT RS PrometheusRule(s) remain"
             ((errors++)) || true
@@ -3271,8 +3649,8 @@ phase_1() {
         CURRENT_MODE="$FORCE_MODE"
     fi
 
-    log_substep "Ensuring both RS features enabled"
-    patch_rs_features true true
+    log_substep "Ensuring RS features enabled"
+    patch_rs_baseline || { PHASE_FAIL_REASON="Could not enable the right-sizing baseline"; return 1; }
 
     if [[ "$CURRENT_MODE" == "mco" ]]; then
         wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resources creation" \
@@ -3280,6 +3658,17 @@ phase_1() {
     else
         wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resources creation" \
             resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
+        local support_rc=0
+        wl_pod_support_state || support_rc=$?
+        if [[ $support_rc -eq 2 ]]; then
+            PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+            return 1
+        elif [[ $support_rc -eq 0 ]]; then
+            wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap" \
+                resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+            wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap" \
+                resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+        fi
     fi
 
     log_substep "Running rs-status"
@@ -3310,7 +3699,7 @@ phase_2a() {
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
     log_substep "Disabling namespace RS only"
-    patch_rs_features false true
+    patch_rs_ns_virt false true
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace resource cleanup" \
         not_resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
@@ -3345,7 +3734,7 @@ phase_2b() {
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
     log_substep "Swapping features: namespace on, virtualization off"
-    patch_rs_features true false
+    patch_rs_ns_virt true false
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "feature swap reconciliation" \
         resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
@@ -3381,8 +3770,8 @@ phase_2c() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
-    log_substep "Disabling both RS features"
-    patch_rs_features false false
+    log_substep "Disabling all RS features"
+    patch_rs_all_off
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "full resource cleanup" \
         not_resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
@@ -3407,8 +3796,8 @@ phase_2d() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
-    log_substep "Re-enabling both RS features"
-    patch_rs_features true true
+    log_substep "Re-enabling all RS features"
+    patch_rs_baseline
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "resource restoration" \
         resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
@@ -3439,8 +3828,8 @@ phase_2e() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mco || { PHASE_FAIL_REASON="Failed to switch to MCO mode"; return 1; }
 
-    log_substep "Ensuring both RS features enabled"
-    patch_rs_features true true
+    log_substep "Ensuring RS features enabled"
+    patch_rs_baseline
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "baseline resource creation" \
         resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
@@ -3668,7 +4057,7 @@ phase_14() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO reinstall failed"; return 1; }
 
     log_substep "Enabling RS features"
-    patch_rs_features true true
+    patch_rs_baseline
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resource creation" \
         resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
 
@@ -3743,8 +4132,8 @@ phase_5() {
     log_substep "Cleaning up stuck ManifestWorks (all clusters)"
     cleanup_stuck_mcoa_mw
 
-    log_substep "Enabling both RS features"
-    patch_rs_features true true
+    log_substep "Enabling RS features"
+    patch_rs_baseline
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resource creation" \
         resource_exists policy rs-prom-rules-policy "$GLOBAL_SET_NAMESPACE" || true
 
@@ -3787,10 +4176,10 @@ phase_5() {
     fi
 
     log_substep "Checking ADC state"
-    verify_adc_state "enabled" "enabled" || ((errors++)) || true
+    verify_adc_flags "enabled" "enabled" "enabled" "enabled" || ((errors++)) || true
 
     log_substep "Checking Perses dashboards"
-    verify_perses_dashboards "true" "true" || ((errors++)) || true
+    verify_perses_flags "true" "true" "true" "true" || ((errors++)) || true
 
     if [[ $errors -gt 0 ]]; then
         PHASE_FAIL_REASON="$errors assertion(s) failed"
@@ -4220,7 +4609,7 @@ phase_9a() {
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
     log_substep "Disabling namespace RS only (MCOA mode)"
-    patch_rs_features false true
+    patch_rs_ns_virt false true || { PHASE_FAIL_REASON="Could not disable namespace right-sizing"; return 1; }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace resource cleanup" \
         not_resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
@@ -4231,11 +4620,21 @@ phase_9a() {
     log_substep "Verifying virt resources retained"
     assert_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
 
+    local support_rc=0
+    wl_pod_support_state || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        ((errors++)) || true
+    elif [[ $support_rc -eq 0 ]]; then
+        log_substep "Verifying workload and pod resources retained"
+        assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+        assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    fi
+
     log_substep "Checking ADC state"
-    verify_adc_state "disabled" "enabled" || ((errors++)) || true
+    verify_adc_flags "disabled" "enabled" "enabled" "enabled" || ((errors++)) || true
     verify_adc_delegation "true" || ((errors++)) || true
 
-    verify_perses_dashboards "false" "true" || ((errors++)) || true
+    verify_perses_flags "false" "true" "true" "true" || ((errors++)) || true
 
     CURRENT_MODE="mcoa"
 
@@ -4257,7 +4656,7 @@ phase_9b() {
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
     log_substep "Swapping features: namespace on, virtualization off (MCOA mode)"
-    patch_rs_features true false
+    patch_rs_ns_virt true false || { PHASE_FAIL_REASON="Could not swap namespace and virtualization right-sizing"; return 1; }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace resource restoration" \
         resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
@@ -4270,11 +4669,21 @@ phase_9b() {
     log_substep "Verifying virt resources deleted"
     assert_not_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
 
+    local support_rc=0
+    wl_pod_support_state || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        ((errors++)) || true
+    elif [[ $support_rc -eq 0 ]]; then
+        log_substep "Verifying workload and pod resources retained"
+        assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+        assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    fi
+
     log_substep "Checking ADC state"
-    verify_adc_state "enabled" "disabled" || ((errors++)) || true
+    verify_adc_flags "enabled" "disabled" "enabled" "enabled" || ((errors++)) || true
     verify_adc_delegation "true" || ((errors++)) || true
 
-    verify_perses_dashboards "true" "false" || ((errors++)) || true
+    verify_perses_flags "true" "false" "true" "true" || ((errors++)) || true
 
     CURRENT_MODE="mcoa"
 
@@ -4295,19 +4704,31 @@ phase_9c() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
-    log_substep "Disabling both RS features (MCOA mode)"
-    patch_rs_features false false
+    log_substep "Disabling all RS features (MCOA mode)"
+    patch_rs_all_off || { PHASE_FAIL_REASON="Could not disable right-sizing features"; return 1; }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace resource cleanup" \
         not_resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "virt resource cleanup" \
         not_resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || true
+    local support_rc=0
+    wl_pod_support_state || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+        return 1
+    elif [[ $support_rc -eq 0 ]]; then
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload resource cleanup" \
+            not_resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod resource cleanup" \
+            not_resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    fi
 
     log_substep "Verifying all RS resources deleted"
-    verify_all_rs_resources_deleted "mcoa" || ((errors++)) || true
+    # GPU right-sizing stays on, so its PrometheusRule is allowed to remain.
+    verify_all_rs_resources_deleted "mcoa" true || ((errors++)) || true
 
     log_substep "Checking ADC state"
-    verify_adc_state "disabled" "disabled" || ((errors++)) || true
+    verify_adc_flags "disabled" "disabled" "disabled" "disabled" || ((errors++)) || true
     verify_adc_delegation "true" || ((errors++)) || true
 
     verify_no_perses_dashboards "mcoa" || ((errors++)) || true
@@ -4331,22 +4752,33 @@ phase_9d() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
-    log_substep "Re-enabling both RS features (MCOA mode)"
-    patch_rs_features true true
+    log_substep "Re-enabling RS features (MCOA mode)"
+    patch_rs_baseline || { PHASE_FAIL_REASON="Could not re-enable right-sizing features"; return 1; }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "MCOA configmap restoration" \
         resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "MCOA virt configmap restoration" \
         resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || true
+    local support_rc=0
+    wl_pod_support_state || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+        return 1
+    elif [[ $support_rc -eq 0 ]]; then
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap restoration" \
+            resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap restoration" \
+            resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    fi
 
     log_substep "Verifying all RS resources restored"
     verify_all_rs_resources_exist "mcoa" || ((errors++)) || true
 
     log_substep "Checking ADC state"
-    verify_adc_state "enabled" "enabled" || ((errors++)) || true
+    verify_adc_flags "enabled" "enabled" "enabled" "enabled" || ((errors++)) || true
     verify_adc_delegation "true" || ((errors++)) || true
 
-    verify_perses_dashboards "true" "true" || ((errors++)) || true
+    verify_perses_flags "true" "true" "true" "true" || ((errors++)) || true
 
     CURRENT_MODE="mcoa"
 
@@ -4371,8 +4803,8 @@ phase_9e() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
-    log_substep "Ensuring both RS features enabled"
-    patch_rs_features true true
+    log_substep "Ensuring RS features enabled"
+    patch_rs_baseline || { PHASE_FAIL_REASON="Could not enable the right-sizing baseline"; return 1; }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "MCOA configmap creation" \
         resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
@@ -4408,6 +4840,14 @@ phase_9e() {
     log_substep "Verifying ConfigMaps unchanged in $OBS_NAMESPACE"
     assert_exists configmap rs-namespace-config "$OBS_NAMESPACE" || ((errors++)) || true
     assert_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
+    local support_rc=0
+    wl_pod_support_state || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        ((errors++)) || true
+    elif [[ $support_rc -eq 0 ]]; then
+        assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+        assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    fi
 
     log_substep "Resetting namespaceBinding to default"
     patch_rs_namespace_binding "" ""
@@ -5049,6 +5489,156 @@ phase_9f() {
 }
 
 # =============================================================================
+# Phase 9g: Workload and pod are independent of namespace and virtualization
+# =============================================================================
+
+# Wait until every OpenShift cluster renders the four right-sizing rules.
+wait_for_rendered_rs_rules() {
+    local wait_rule
+    for wait_rule in acm-rs-namespace-prometheus-rules acm-rs-virt-prometheus-rules \
+        "$RS_WORKLOAD_PROMETHEUSRULE" "$RS_POD_PROMETHEUSRULE"; do
+        wait_until 120 5 "$wait_rule rendered" manifestwork_contains "$wait_rule" || true
+    done
+}
+
+# assert_rendered_rule <present|absent> <rule-name>
+# A failed ManifestWork read counts as an error, not as absence.
+assert_rendered_rule() {
+    local want="$1" rule="$2" rc=0
+    if [[ "$want" == "present" ]]; then
+        mw_rendered_match_state name "$rule" || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            log_error "  Could not read ManifestWorks while checking $rule"
+            return 1
+        fi
+        if [[ $rc -eq 0 ]]; then
+            log_success "  Every OpenShift cluster renders $rule"
+            return 0
+        fi
+        log_error "  $rule is missing from at least one OpenShift cluster"
+        return 1
+    fi
+    mw_rendered_rule_absent "$rule" || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "  Could not read ManifestWorks while checking $rule"
+        return 1
+    fi
+    if [[ $rc -eq 0 ]]; then
+        log_success "  $rule is absent from every OpenShift cluster"
+        return 0
+    fi
+    log_error "  $rule is still rendered on at least one OpenShift cluster"
+    return 1
+}
+
+phase_9g() {
+    if release_is_216; then
+        PHASE_SKIP_REASON="Not applicable to ACM 2.16 (MCO-only; no MCOA support)"
+        return 2
+    fi
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -ne 0 ]]; then
+        PHASE_SKIP_REASON="MCO CRD has no workload or pod right-sizing"
+        return 2
+    fi
+    local errors=0
+
+    ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
+    ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
+    capture_rs_feature_state || { PHASE_FAIL_REASON="Could not capture the original right-sizing feature state"; return 1; }
+
+    log_substep "Enabling namespace, virtualization, workload, and pod"
+    patch_rs_baseline || { PHASE_FAIL_REASON="Could not enable the right-sizing baseline"; return 1; }
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap" \
+        resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap" \
+        resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    wait_for_rendered_rs_rules
+    assert_rendered_rule present acm-rs-namespace-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present acm-rs-virt-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_POD_PROMETHEUSRULE" || ((errors++)) || true
+
+    log_substep "Disabling workload RS, keeping namespace, virtualization, and pod"
+    patch_rs_features true true false true || ((errors++)) || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap cleanup" \
+        not_resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    wait_until 120 5 "workload PrometheusRule removed" \
+        mw_lacks_rule "$RS_WORKLOAD_PROMETHEUSRULE" || true
+
+    assert_not_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_exists configmap rs-namespace-config "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_exists configmap rs-virt-config "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_rendered_rule absent "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_POD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present acm-rs-namespace-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present acm-rs-virt-prometheus-rules || ((errors++)) || true
+    verify_adc_state "enabled" "enabled" "disabled" "enabled" || ((errors++)) || true
+    verify_perses_dashboards "true" "true" "false" "true" || ((errors++)) || true
+
+    log_substep "Swapping: workload on, pod off"
+    patch_rs_features true true true false || ((errors++)) || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap restoration" \
+        resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap cleanup" \
+        not_resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+    wait_until 120 5 "pod PrometheusRule removed" \
+        mw_lacks_rule "$RS_POD_PROMETHEUSRULE" || true
+    wait_until 120 5 "workload PrometheusRule restored" \
+        manifestwork_contains "$RS_WORKLOAD_PROMETHEUSRULE" || true
+
+    assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_not_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_rendered_rule absent "$RS_POD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present acm-rs-namespace-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present acm-rs-virt-prometheus-rules || ((errors++)) || true
+    verify_adc_state "enabled" "enabled" "enabled" "disabled" || ((errors++)) || true
+    verify_perses_dashboards "true" "true" "true" "false" || ((errors++)) || true
+
+    log_substep "Keeping workload and pod on while namespace and virtualization are off"
+    patch_rs_features false false true true || ((errors++)) || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace configmap cleanup" \
+        not_resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
+    wait_until 120 5 "namespace PrometheusRule removed" \
+        mw_lacks_rule acm-rs-namespace-prometheus-rules || true
+    assert_rendered_rule absent acm-rs-namespace-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule absent acm-rs-virt-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_POD_PROMETHEUSRULE" || ((errors++)) || true
+    verify_adc_state "disabled" "disabled" "enabled" "enabled" || ((errors++)) || true
+    verify_perses_dashboards "false" "false" "true" "true" || ((errors++)) || true
+
+    log_substep "Re-enabling namespace, virtualization, workload, and pod"
+    patch_rs_features true true true true || ((errors++)) || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "namespace configmap restoration" \
+        resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
+    wait_until "$TIMEOUT_E2E_RECONCILE" 5 "virt configmap restoration" \
+        resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || true
+    wait_for_rendered_rs_rules
+    assert_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_WORKLOAD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present "$RS_POD_PROMETHEUSRULE" || ((errors++)) || true
+    assert_rendered_rule present acm-rs-namespace-prometheus-rules || ((errors++)) || true
+    assert_rendered_rule present acm-rs-virt-prometheus-rules || ((errors++)) || true
+    verify_perses_dashboards "true" "true" "true" "true" || ((errors++)) || true
+
+    CURRENT_MODE="mcoa"
+    if [[ $errors -gt 0 ]]; then
+        PHASE_FAIL_REASON="Workload/pod toggle failed — see errors above"
+        return 1
+    fi
+    return 0
+}
+
+# =============================================================================
 # Phase 4 & 10a: ConfigMap Propagation
 # =============================================================================
 
@@ -5141,29 +5731,74 @@ phase_10a() {
     # MCOA Watcher watches RS ConfigMaps and calls addonManager.Trigger() for all clusters.
     # The percentage appears in PrometheusRule expr as "(120/100)".
     wait_until 120 5 "ManifestWork update" \
-        manifestwork_contains "120/100" || true
+        mw_rule_expr_has "acm-rs-namespace-prometheus-rules" "120/100" || true
 
     log_substep "Checking PrometheusRule in ManifestWork contains updated percentage"
-    local found_120=false
-    local mc_list
-    mc_list=$(kube_retry $KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
-    for mc in $mc_list; do
-        for mw in $(kube_retry $KUBE_CLI get manifestwork -n "$mc" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
-            if kube_retry $KUBE_CLI get "$mw" -n "$mc" -o json 2>/dev/null | \
-                jq -e '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | .spec.groups[]?.rules[]?.expr | select(test("120/100"))] | length > 0' >/dev/null 2>&1; then
-                found_120=true
-                log_success "  $mc: PrometheusRule expr contains (120/100)"
-                break 2
-            fi
-        done
-    done
-    if [[ "$found_120" == "false" ]]; then
-        log_error "  No PrometheusRule in ManifestWorks contains (120/100)"
+    if mw_rule_expr_has "acm-rs-namespace-prometheus-rules" "120/100"; then
+        log_success "  Every OpenShift cluster renders (120/100)"
+    else
+        log_error "  Namespace PrometheusRule does not contain (120/100) on every OpenShift cluster"
         ((errors++)) || true
     fi
 
     log_substep "Restoring the captured rs-namespace-config"
     restore_rs_rule_config rs-namespace-config "$E2E_CAPTURED_NS_RULE_CONFIG" || ((errors++)) || true
+
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+        restore_rs_rule_config rs-namespace-config "$E2E_CAPTURED_NS_RULE_CONFIG" || true
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        capture_rs_feature_state || { PHASE_FAIL_REASON="Could not capture the original right-sizing feature state"; return 1; }
+        log_substep "Propagating workload and pod ConfigMaps"
+        patch_mco_analytics_flags workload=true pod=true || {
+            log_error "  Could not enable workload and pod right-sizing"
+            ((errors++)) || true
+        }
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "workload configmap" \
+            resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE" || true
+        wait_until "$TIMEOUT_E2E_RECONCILE" 5 "pod configmap" \
+            resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE" || true
+        capture_rs_rule_configs
+        local pair cm rule captured
+        for pair in "${RS_WORKLOAD_CONFIGMAP}:${RS_WORKLOAD_PROMETHEUSRULE}" "${RS_POD_CONFIGMAP}:${RS_POD_PROMETHEUSRULE}"; do
+            cm="${pair%%:*}"
+            rule="${pair##*:}"
+            if [[ "$cm" == "$RS_WORKLOAD_CONFIGMAP" ]]; then
+                captured="${E2E_CAPTURED_WL_RULE_CONFIG:-}"
+            else
+                captured="${E2E_CAPTURED_POD_RULE_CONFIG:-}"
+            fi
+            if [[ -z "$captured" ]]; then
+                log_error "  Could not capture $cm before changing recommendationPercentage"
+                ((errors++)) || true
+                continue
+            fi
+            log_substep "Modifying $cm: recommendationPercentage -> 130"
+            patch_rs_rule_config "$cm" recommendationPercentage 130 || {
+                log_error "  Could not update $cm"
+                ((errors++)) || true
+                restore_rs_rule_config "$cm" "$captured" || true
+                continue
+            }
+            wait_until 120 5 "$rule update" mw_rule_expr_has "$rule" "130/100" || true
+            if mw_rule_expr_has "$rule" "130/100"; then
+                log_success "  $rule expr contains (130/100)"
+            else
+                log_error "  $rule does not contain (130/100)"
+                ((errors++)) || true
+            fi
+            log_substep "Restoring the captured $cm"
+            restore_rs_rule_config "$cm" "$captured" || ((errors++)) || true
+        done
+        if [[ "$E2E_CAPTURED_WL_FEATURE" =~ ^(true|false)$ && "$E2E_CAPTURED_POD_FEATURE" =~ ^(true|false)$ ]]; then
+            log_substep "Restoring the captured workload and pod feature flags"
+            patch_mco_analytics_flags "workload=$E2E_CAPTURED_WL_FEATURE" "pod=$E2E_CAPTURED_POD_FEATURE" || ((errors++)) || true
+        fi
+    fi
 
     CURRENT_MODE="mcoa"
 
@@ -6146,8 +6781,15 @@ phase_4a() {
     fi
 
     log_substep "Verifying no RS Perses dashboards (MCO mode)"
-    for db in "$RS_NS_DASHBOARD" "${RS_VM_DASHBOARDS[@]}"; do
-        if perses_dashboard_exists "$db"; then
+    local -a mco_mode_dashboards=("$RS_NS_DASHBOARD" "${RS_VM_DASHBOARDS[@]}" "${RS_WORKLOAD_DASHBOARDS[@]}" "${RS_POD_DASHBOARDS[@]}")
+    local db dash_rc
+    for db in "${mco_mode_dashboards[@]}"; do
+        dash_rc=0
+        perses_dashboard_exists "$db" || dash_rc=$?
+        if [[ $dash_rc -eq 2 ]]; then
+            log_error "  persesdashboard/$db could not be read"
+            ((errors++)) || true
+        elif [[ $dash_rc -eq 0 ]]; then
             log_error "  persesdashboard/$db EXISTS — should not be created in MCO mode"
             ((errors++)) || true
         else
@@ -6187,8 +6829,8 @@ phase_15() {
     ensure_mco_installed || { PHASE_FAIL_REASON="MCO not installed or not ready"; return 1; }
     ensure_mode mcoa || { PHASE_FAIL_REASON="Failed to switch to MCOA mode"; return 1; }
 
-    log_substep "Enabling both RS features"
-    patch_rs_features true true
+    log_substep "Enabling RS features"
+    patch_rs_baseline
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resource creation" \
         resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || true
 
@@ -6225,7 +6867,7 @@ phase_15() {
     else
         log_error "  RS features not auto-enabled after reinstall"
         ((errors++)) || true
-        patch_rs_features true true
+        patch_rs_baseline
         wait_until "$TIMEOUT_E2E_RECONCILE" 5 "RS resource creation" \
             resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
     fi
@@ -6291,9 +6933,9 @@ phase_16() {
     fi
 
     log_substep "Checking ADC state"
-    verify_adc_state "enabled" "enabled" || ((errors++)) || true
+    verify_adc_flags "enabled" "enabled" "enabled" "enabled" || ((errors++)) || true
 
-    verify_perses_dashboards "true" "true" || ((errors++)) || true
+    verify_perses_flags "true" "true" "true" "true" || ((errors++)) || true
 
     log_substep "Switching back to MCO mode"
     $KUBE_CLI annotate mco "$MCO_NAME" "$RS_ANNOTATION-" --overwrite 2>/dev/null || true
@@ -6338,6 +6980,21 @@ phase_17() {
         return 1
     fi
     log_success "  Spoke $ctx reachable"
+
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload or pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -eq 0 ]]; then
+        capture_rs_feature_state || { PHASE_FAIL_REASON="Could not capture the original right-sizing feature state"; return 1; }
+        log_substep "Enabling workload and pod right-sizing before metrics collection"
+        patch_mco_analytics_flags workload=true pod=true || {
+            PHASE_FAIL_REASON="Could not enable workload and pod right-sizing"
+            return 1
+        }
+    fi
 
     log_substep "Checking RS PrometheusRules on spoke"
     local pr_count
@@ -6585,6 +7242,254 @@ phase_20() {
 
     if [[ $errors -gt 0 ]]; then
         PHASE_FAIL_REASON="$errors namespace metric(s) missing or classification mismatch"
+        return 1
+    fi
+    return 0
+}
+
+# Query federated workload or pod metrics for one namespace.
+# Sets QUERY_MISSES to the number of series that had no data.
+query_level_metrics() {
+    local level="$1" ns="$2" cluster="${3:-}"
+    local metric value selector
+    QUERY_MISSES=0
+    selector="namespace=\"$ns\""
+    [[ -n "$cluster" ]] && selector+=",cluster=\"$cluster\""
+    local -a metrics=(cpu_request cpu_limit cpu_usage cpu_recommendation memory_request memory_limit memory_usage memory_recommendation)
+    for metric in "${metrics[@]}"; do
+        local full_metric="acm_rs:${level}:${metric}"
+        value=$(thanos_query_metric "$full_metric" "$selector")
+        if [[ -n "$value" ]]; then
+            log_success "  $full_metric{$ns} = $value"
+        else
+            log_error "  $full_metric{$ns}: no data"
+            QUERY_MISSES=$((QUERY_MISSES + 1))
+        fi
+    done
+}
+
+# ManagedCluster name for the namespace spoke. The kube context name is used
+# when it matches a ManagedCluster, which is how the other spoke checks resolve it.
+namespace_spoke_cluster_name() {
+    local managed
+    managed=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' --request-timeout=20s 2>/dev/null) || return 1
+    echo "$managed" | tr ' ' '\n' | grep -x "$NAMESPACE_SPOKE_CONTEXT" >/dev/null || return 1
+    printf '%s\n' "$NAMESPACE_SPOKE_CONTEXT"
+}
+
+# recommendationPercentage from one RS ConfigMap, or 110 when it is unset.
+rs_recommendation_percentage() {
+    local cm="$1" blob pct
+    blob=$(rs_rule_config_from_cluster "$cm" "$OBS_NAMESPACE" 2>/dev/null || true)
+    pct=$(rs_rule_config_get "$blob" recommendationPercentage 2>/dev/null || true)
+    [[ "$pct" =~ ^[0-9]+$ ]] || pct=110
+    printf '%s\n' "$pct"
+}
+
+phase_20w() {
+    if [[ "$DATA_PLANE" != "true" && -z "$SELECTED_PHASES" ]]; then
+        PHASE_SKIP_REASON="Use --data-plane to enable"
+        return 2
+    fi
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has workload right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -ne 0 ]]; then
+        PHASE_SKIP_REASON="MCO CRD has no workload right-sizing"
+        return 2
+    fi
+
+    local errors=0 ns cluster
+    switch_context "$HUB_CONTEXT" || { PHASE_FAIL_REASON="Cannot switch to hub context"; return 1; }
+    cluster=$(namespace_spoke_cluster_name) || {
+        PHASE_FAIL_REASON="Namespace spoke context $NAMESPACE_SPOKE_CONTEXT is not a ManagedCluster name"
+        return 1
+    }
+    for ns in "$RS_NS_WORKLOAD_NS" "$RS_NS_OVERESTIMATED_NS" "$RS_NS_IDEAL_NS"; do
+        if ! $KUBE_CLI --context="$NAMESPACE_SPOKE_CONTEXT" get namespace "$ns" &>/dev/null 2>&1; then
+            PHASE_FAIL_REASON="Namespace $ns not found on $NAMESPACE_SPOKE_CONTEXT — run phase 17 first"
+            return 1
+        fi
+    done
+
+    log_substep "Discovering Thanos endpoint"
+    if ! discover_thanos_endpoint; then
+        stop_thanos_port_forward
+        PHASE_FAIL_REASON="No Thanos endpoint found on hub"
+        return 1
+    fi
+    THANOS_TOKEN=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
+
+    for ns in "$RS_NS_WORKLOAD_NS" "$RS_NS_OVERESTIMATED_NS" "$RS_NS_IDEAL_NS"; do
+        log_substep "Checking workload metrics for $ns on $cluster"
+        query_level_metrics workload "$ns" "$cluster"
+        errors=$((errors + QUERY_MISSES))
+    done
+
+    log_substep "Checking named Deployment workloads"
+    local spec wl value selector
+    for spec in "${RS_NS_OVERESTIMATED_NS}:idle-overestimated" "${RS_NS_IDEAL_NS}:ideal-range"; do
+        ns="${spec%%:*}"
+        wl="${spec##*:}"
+        selector="cluster=\"$cluster\",namespace=\"$ns\",workload=\"$wl\",workload_type=\"Deployment\""
+        value=$(thanos_query_metric "acm_rs:workload:cpu_request" "$selector")
+        if [[ -n "$value" ]]; then
+            log_success "  $wl cpu_request = $value"
+        else
+            log_error "  $wl: no acm_rs:workload:cpu_request series"
+            errors=$((errors + 1))
+        fi
+    done
+
+    log_substep "Checking ideal-range request, usage, and recommendation"
+    selector="cluster=\"$cluster\",namespace=\"$RS_NS_IDEAL_NS\",workload=\"ideal-range\",workload_type=\"Deployment\""
+    local request usage recommendation pct expected
+    request=$(thanos_query_metric "acm_rs:workload:cpu_request" "$selector")
+    usage=$(thanos_query_metric "acm_rs:workload:cpu_usage" "$selector")
+    recommendation=$(thanos_query_metric "acm_rs:workload:cpu_recommendation" "$selector")
+    pct=$(rs_recommendation_percentage "$RS_WORKLOAD_CONFIGMAP")
+    if [[ -z "$request" ]] || ! awk -v v="$request" 'BEGIN { exit !(v > 0.04 && v < 0.06) }'; then
+        log_error "  ideal-range cpu_request is ${request:-missing}, expected about 0.05"
+        errors=$((errors + 1))
+    else
+        log_success "  ideal-range cpu_request = $request"
+    fi
+    if [[ -z "$usage" || -z "$recommendation" ]] || ! awk -v u="$usage" -v r="$recommendation" 'BEGIN { exit !(u > 0 && r > 0) }'; then
+        log_error "  ideal-range usage or recommendation is missing or zero"
+        errors=$((errors + 1))
+    else
+        expected=$(awk -v u="$usage" -v p="$pct" 'BEGIN { printf "%.6f", u * p / 100 }')
+        if awk -v r="$recommendation" -v e="$expected" 'BEGIN { d = r - e; if (d < 0) d = -d; exit !(e > 0 && d / e <= 0.35) }'; then
+            log_success "  ideal-range cpu_recommendation $recommendation is close to usage $usage * ${pct}%"
+        else
+            log_error "  ideal-range cpu_recommendation $recommendation is not close to $expected"
+            errors=$((errors + 1))
+        fi
+    fi
+
+    log_substep "Checking one CronJob owner"
+    selector="cluster=\"$cluster\",namespace=\"$RS_NS_WORKLOAD_NS\",workload=\"simple-cpu-workload\",workload_type=\"CronJob\""
+    value=$(thanos_query_metric "acm_rs:workload:cpu_request" "$selector")
+    if [[ -n "$value" ]] && awk -v v="$value" 'BEGIN { exit !(v > 0) }'; then
+        log_success "  simple-cpu-workload cpu_request = $value"
+    else
+        log_error "  simple-cpu-workload: no positive acm_rs:workload:cpu_request series"
+        errors=$((errors + 1))
+    fi
+
+    stop_thanos_port_forward
+    if [[ $errors -gt 0 ]]; then
+        PHASE_FAIL_REASON="$errors workload metric check(s) failed"
+        return 1
+    fi
+    return 0
+}
+
+phase_20p() {
+    if [[ "$DATA_PLANE" != "true" && -z "$SELECTED_PHASES" ]]; then
+        PHASE_SKIP_REASON="Use --data-plane to enable"
+        return 2
+    fi
+    local support_rc=0
+    workload_pod_rs_supported || support_rc=$?
+    if [[ $support_rc -eq 2 ]]; then
+        PHASE_FAIL_REASON="Could not tell whether the MCO CRD has pod right-sizing"
+        return 1
+    fi
+    if [[ $support_rc -ne 0 ]]; then
+        PHASE_SKIP_REASON="MCO CRD has no pod right-sizing"
+        return 2
+    fi
+
+    local errors=0 ns value cluster
+    switch_context "$HUB_CONTEXT" || { PHASE_FAIL_REASON="Cannot switch to hub context"; return 1; }
+    cluster=$(namespace_spoke_cluster_name) || {
+        PHASE_FAIL_REASON="Namespace spoke context $NAMESPACE_SPOKE_CONTEXT is not a ManagedCluster name"
+        return 1
+    }
+    for ns in "$RS_NS_WORKLOAD_NS" "$RS_NS_OVERESTIMATED_NS" "$RS_NS_IDEAL_NS"; do
+        if ! $KUBE_CLI --context="$NAMESPACE_SPOKE_CONTEXT" get namespace "$ns" &>/dev/null 2>&1; then
+            PHASE_FAIL_REASON="Namespace $ns not found on $NAMESPACE_SPOKE_CONTEXT — run phase 17 first"
+            return 1
+        fi
+    done
+
+    log_substep "Discovering Thanos endpoint"
+    if ! discover_thanos_endpoint; then
+        stop_thanos_port_forward
+        PHASE_FAIL_REASON="No Thanos endpoint found on hub"
+        return 1
+    fi
+    THANOS_TOKEN=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
+
+    for ns in "$RS_NS_WORKLOAD_NS" "$RS_NS_OVERESTIMATED_NS" "$RS_NS_IDEAL_NS"; do
+        log_substep "Checking pod metrics for $ns"
+        query_level_metrics pod "$ns" "$cluster"
+        errors=$((errors + QUERY_MISSES))
+        value=$(thanos_query_metric "acm_rs:pod:info" "cluster=\"$cluster\",namespace=\"$ns\"")
+        if [[ -n "$value" ]]; then
+            log_success "  acm_rs:pod:info{$ns} = $value"
+        else
+            log_error "  acm_rs:pod:info{$ns}: no data"
+            errors=$((errors + 1))
+        fi
+    done
+
+    log_substep "Checking pods owned by the test Deployments"
+    local spec wl
+    for spec in "${RS_NS_OVERESTIMATED_NS}:idle-overestimated" "${RS_NS_IDEAL_NS}:ideal-range"; do
+        ns="${spec%%:*}"
+        wl="${spec##*:}"
+        value=$(thanos_query_metric "acm_rs:pod:cpu_request" \
+            "cluster=\"$cluster\",namespace=\"$ns\",workload=\"$wl\",workload_type=\"Deployment\"")
+        if [[ -n "$value" ]] && awk -v v="$value" 'BEGIN { exit !(v > 0) }'; then
+            log_success "  pod $wl cpu_request = $value"
+        else
+            log_error "  pod $wl: no positive acm_rs:pod:cpu_request series"
+            errors=$((errors + 1))
+        fi
+    done
+    value=$(thanos_query_metric "acm_rs:pod:cpu_request" \
+        "cluster=\"$cluster\",namespace=\"$RS_NS_WORKLOAD_NS\",workload=\"simple-cpu-workload\",workload_type=\"CronJob\"")
+    if [[ -n "$value" ]] && awk -v v="$value" 'BEGIN { exit !(v > 0) }'; then
+        log_success "  pod simple-cpu-workload cpu_request = $value"
+    else
+        log_error "  pod simple-cpu-workload: no positive acm_rs:pod:cpu_request series"
+        errors=$((errors + 1))
+    fi
+
+    log_substep "Checking ideal-range pod request, usage, and recommendation"
+    local selector request usage recommendation pct expected
+    selector="cluster=\"$cluster\",namespace=\"$RS_NS_IDEAL_NS\",workload=\"ideal-range\",workload_type=\"Deployment\""
+    request=$(thanos_query_metric "acm_rs:pod:cpu_request" "$selector")
+    usage=$(thanos_query_metric "acm_rs:pod:cpu_usage" "$selector")
+    recommendation=$(thanos_query_metric "acm_rs:pod:cpu_recommendation" "$selector")
+    pct=$(rs_recommendation_percentage "$RS_POD_CONFIGMAP")
+    if [[ -z "$request" ]] || ! awk -v v="$request" 'BEGIN { exit !(v > 0.04 && v < 0.06) }'; then
+        log_error "  ideal-range pod cpu_request is ${request:-missing}, expected about 0.05"
+        errors=$((errors + 1))
+    else
+        log_success "  ideal-range pod cpu_request = $request"
+    fi
+    if [[ -z "$usage" || -z "$recommendation" ]] || ! awk -v u="$usage" -v r="$recommendation" 'BEGIN { exit !(u > 0 && r > 0) }'; then
+        log_error "  ideal-range pod usage or recommendation is missing or zero"
+        errors=$((errors + 1))
+    else
+        expected=$(awk -v u="$usage" -v p="$pct" 'BEGIN { printf "%.6f", u * p / 100 }')
+        if awk -v r="$recommendation" -v e="$expected" 'BEGIN { d = r - e; if (d < 0) d = -d; exit !(e > 0 && d / e <= 0.35) }'; then
+            log_success "  ideal-range pod cpu_recommendation $recommendation is close to usage $usage * ${pct}%"
+        else
+            log_error "  ideal-range pod cpu_recommendation $recommendation is not close to $expected"
+            errors=$((errors + 1))
+        fi
+    fi
+
+    stop_thanos_port_forward
+    if [[ $errors -gt 0 ]]; then
+        PHASE_FAIL_REASON="$errors pod metric(s) missing"
         return 1
     fi
     return 0
@@ -7859,8 +8764,8 @@ main() {
     run_phase "1"   "Baseline resource verification"  phase_1
     run_phase "2a"  "Disable namespace RS only"       phase_2a
     run_phase "2b"  "Swap features (ns on, virt off)" phase_2b
-    run_phase "2c"  "Disable both features"           phase_2c
-    run_phase "2d"  "Re-enable both features"         phase_2d
+    run_phase "2c"  "Disable all RS features"          phase_2c
+    run_phase "2d"  "Re-enable all RS features"        phase_2d
     run_phase "2e"  "NamespaceBinding change (MCO)"   phase_2e
     run_phase "3"   "Spoke validation"                phase_3
     run_phase "4"   "ConfigMap propagation (MCO)"     phase_4
@@ -7871,10 +8776,11 @@ main() {
     run_phase "8"   "Placement filter"                phase_8
     run_phase "9a"  "Disable namespace RS (MCOA)"     phase_9a
     run_phase "9b"  "Swap features (MCOA)"            phase_9b
-    run_phase "9c"  "Disable both (MCOA)"             phase_9c
-    run_phase "9d"  "Re-enable both (MCOA)"           phase_9d
+    run_phase "9c"  "Disable all RS features (MCOA)"  phase_9c
+    run_phase "9d"  "Re-enable all RS features (MCOA)" phase_9d
     run_phase "9e"  "NamespaceBinding change (MCOA)"  phase_9e
     run_phase "9f"  "Non-OpenShift vendor (MCOA)"     phase_9f
+    run_phase "9g"  "Workload/pod toggle (MCOA)"      phase_9g
     run_phase "10a" "ConfigMap propagation (MCOA)"    phase_10a
     run_phase "10b" "Evaluation interval propagation (MCOA)" phase_10b
     run_phase "10c" "Evaluation interval validation/write-back (MCOA)" phase_10c
@@ -7889,6 +8795,8 @@ main() {
     run_phase "18"  "Deploy VM workloads"             phase_18
     run_phase "19"  "Metrics collection wait"         phase_19
     run_phase "20"  "Namespace metrics validation"    phase_20
+    run_phase "20w" "Workload metrics validation"     phase_20w
+    run_phase "20p" "Pod metrics validation"          phase_20p
     run_phase "21"  "VM metrics validation"           phase_21
     run_phase "21a" "VM dashboard query consistency"  phase_21a
     run_phase "21b" "Stopped VM exclusion + Perses stat check" phase_21b

@@ -415,7 +415,7 @@ do_uninstall() {
     if resource_exists mco "$MCO_NAME"; then
         # Read RS mode BEFORE deletion — MCO CR annotation is gone after delete
         local rs_mode
-        if release_is_50; then
+        if release_is_5x; then
             rs_mode="mcoa"
         elif release_is_216; then
             rs_mode="mco"

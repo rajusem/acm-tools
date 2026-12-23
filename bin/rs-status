@@ -263,9 +263,9 @@ while [[ $# -gt 0 ]]; do
         --watch)    WATCH_MODE=true; shift ;;
         --json)     JSON_MODE=true; shift ;;
         --release)
-            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, or 5.0"; exit 1; }
+            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             RS_RELEASE="${2}"
-            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || { log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || { log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         *) log_error "Unknown option: $1"; usage; exit 1 ;;
@@ -274,8 +274,9 @@ done
 
 # Print the right-sizing dashboard: mode, MCO CR flags, AddOnDeploymentConfig,
 # RS ConfigMaps with their configured and rendered intervals, percentile profiles
-# in MCOA mode (including workload and pod rows), mode-specific resources, spoke
-# PrometheusRules (unless --hub-only), operator pods, COO/Perses and images.
+# in MCOA mode (including workload and pod rows), mode-specific resources (in
+# MCOA mode with the vendor overrides), spoke PrometheusRules (unless
+# --hub-only), operator pods, COO/Perses and images.
 # With --json, prints show_status_json instead.
 # Each call is one --watch refresh.
 # Globals: resets STATUS_MANIFESTWORKS_READY and STATUS_RENDERED_INTERVALS;
@@ -309,9 +310,15 @@ show_status() {
         -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}" 2>/dev/null || echo "")
 
     local mcoa_active=false
-    if   release_is_50;                               then mcoa_active=true
+    if   release_is_5x;                               then mcoa_active=true
     elif release_is_217 && [[ -n "$annotation" ]];    then mcoa_active=true
     fi
+
+    # Every ManagedCluster and its vendor (MCOA renders RS PrometheusRules for
+    # OpenShift clusters only). Both are empty when the read failed.
+    local vendors mc_names
+    vendors=$(mc_vendor_json) || vendors=""
+    mc_names=$(jq -r '.[].name' <<< "$vendors")
 
     local mode mode_color
     if [[ "$mcoa_active" == "true" ]]; then
@@ -320,7 +327,7 @@ show_status() {
         mode="MCO (Policy-based)"; mode_color="$BLUE"
     fi
     echo -e "  Mode:    ${mode_color}${BOLD}$mode${NC}"
-    echo -e "  Release: ACM $RS_RELEASE"
+    echo -e "  Release: ACM ${RS_MCH_VERSION:-$RS_RELEASE}"
     if release_is_217; then
         echo -e "  MCO CR:  annotation=${annotation:-<not set>}"
     fi
@@ -430,7 +437,7 @@ show_status() {
             elif [[ "$feature_state" == "disabled" ]]; then
                 echo -e "    ${YELLOW}$cm: disabled${NC}"
             else
-                echo -e "    $cm: not in ACM $RS_RELEASE"
+                echo -e "    $cm: not in ACM ${RS_MCH_VERSION:-$RS_RELEASE}"
             fi
         done
     fi
@@ -448,7 +455,7 @@ show_status() {
         echo ""
         echo -e "${BOLD}  ManagedClusterAddon specHash:${NC}"
         local any_empty_hash=false
-        for spoke_name in $($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        for spoke_name in $mc_names; do
             local spec_hash
             spec_hash=$($KUBE_CLI get managedclusteraddon "$MCOA_NAME" -n "$spoke_name" \
                 -o jsonpath='{.status.configReferences[0].desiredConfig.specHash}' 2>/dev/null || echo "")
@@ -466,29 +473,44 @@ show_status() {
         # ManifestWorks
         echo ""
         echo -e "${BOLD}  ManifestWork PrometheusRules:${NC}"
-        local spoke_list
-        spoke_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
-        for spoke_name in $spoke_list; do
-            local pr_names=""
-            for mw in $($KUBE_CLI get manifestwork -n "$spoke_name" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
-                local names
-                names=$($KUBE_CLI get "$mw" -n "$spoke_name" -o json 2>/dev/null | \
-                    jq -r '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | select(.metadata.name | test("acm-rs")) | .metadata.name] | .[]' 2>/dev/null || true)
-                if [[ -n "$names" ]]; then
-                    pr_names="${pr_names:+$pr_names$'\n'}$names"
-                fi
-            done
+        [[ -n "$vendors" ]] || echo -e "    ${RED}Could not read the ManagedClusters${NC}"
+        for spoke_name in $mc_names; do
+            local pr_names="" vendor
+            vendor=$(mc_vendor_of "$vendors" "$spoke_name")
+            if ! pr_names=$(mcoa_rs_rule_names "$spoke_name"); then
+                echo -e "    ${RED}$spoke_name: could not read ManifestWorks${NC}"
+                continue
+            fi
             if [[ -n "$pr_names" ]]; then
-                local pr_count
+                local pr_count pr_color="$GREEN" pr_note=""
                 pr_count=$(echo "$pr_names" | wc -l | tr -d ' ')
-                echo -e "    ${GREEN}$spoke_name: $pr_count PrometheusRule(s)${NC}"
+                if [[ "$vendor" == "non-openshift" ]]; then
+                    pr_color="$YELLOW"; pr_note=" (non-OpenShift: MCOA should render none)"
+                fi
+                echo -e "    ${pr_color}$spoke_name: $pr_count PrometheusRule(s)$pr_note${NC}"
                 echo "$pr_names" | while read -r name; do
-                    echo -e "      ${GREEN}- $name${NC}"
+                    echo -e "      ${pr_color}- $name${NC}"
                 done
+            elif [[ "$vendor" == "non-openshift" ]]; then
+                echo "    $spoke_name: 0 PrometheusRules (non-OpenShift: MCOA renders none)"
             else
                 echo -e "    ${RED}$spoke_name: 0 PrometheusRules${NC}"
             fi
         done
+
+        # Vendor overrides change what MCOA renders: a leftover one makes an
+        # OpenShift cluster lose its RS PrometheusRules.
+        local override_lines override_line
+        override_lines=$(mc_vendor_override_lines "$vendors")
+        if [[ -n "$override_lines" ]]; then
+            echo ""
+            echo -e "${BOLD}  MCOA vendor overrides:${NC}"
+            while IFS= read -r override_line; do
+                echo -e "    ${YELLOW}$override_line${NC}"
+                echo "      lift: $(mc_vendor_lift_hint "${override_line%%:*}")"
+            done <<< "$override_lines"
+            echo "    $MCOA_VENDOR_OVERRIDE_NOTE"
+        fi
     else
         # MCO mode
         echo -e "${BOLD}  MCO Policy Resources (${GLOBAL_SET_NAMESPACE}):${NC}"
@@ -508,9 +530,8 @@ show_status() {
         echo ""
         echo -e "${BOLD}  Spoke PrometheusRules:${NC}"
 
-        local mc_list checked_contexts=""
-        mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
-        for mc in $mc_list; do
+        local checked_contexts=""
+        for mc in $mc_names; do
             local ctx
             ctx=$(mc_to_context "$mc")
 
@@ -524,15 +545,25 @@ show_status() {
             checked_contexts="$checked_contexts $ctx"
 
             if switch_context "$ctx" 2>/dev/null; then
-                local rules
-                rules=$($KUBE_CLI get prometheusrule -n openshift-monitoring --no-headers 2>/dev/null | grep -i "rs-\|acm-rs" || true)
+                local rules color="$GREEN" note=""
+                if [[ "$mcoa_active" == "true" && "$(mc_vendor_of "$vendors" "$mc")" == "non-openshift" ]]; then
+                    color="$YELLOW"; note=" (non-OpenShift: MCOA should render none)"
+                fi
+                # Without the PrometheusRule CRD there are none; any other failure is not "none".
+                if ! rules=$($KUBE_CLI get prometheusrule -n openshift-monitoring --no-headers --request-timeout=10s 2>&1) &&
+                    [[ "$rules" != *"doesn't have a resource type"* ]]; then
+                    echo -e "    ${RED}$mc ($ctx): could not read the PrometheusRules${NC}"
+                    continue
+                fi
+                # Match the name column only: "rs-" can also be in a log line of the CLI.
+                rules=$(awk '$1 ~ /rs-|acm-rs/ {print $1}' <<< "$rules")
                 if [[ -n "$rules" ]]; then
-                    echo -e "    ${GREEN}$mc ($ctx):${NC}"
-                    echo "$rules" | while read -r line; do
-                        local name
-                        name=$(echo "$line" | awk '{print $1}')
-                        echo -e "      ${GREEN}- $name${NC}"
+                    echo -e "    ${color}$mc ($ctx):$note${NC}"
+                    echo "$rules" | while read -r name; do
+                        echo -e "      ${color}- $name${NC}"
                     done
+                elif [[ -n "$note" ]]; then
+                    echo "    $mc ($ctx): no right-sizing PrometheusRules (non-OpenShift: MCOA renders none)"
                 else
                     echo -e "    ${RED}$mc ($ctx): no right-sizing PrometheusRules${NC}"
                 fi
@@ -540,7 +571,9 @@ show_status() {
                 echo -e "    ${RED}$mc ($ctx): could not connect${NC}"
             fi
         done
-        if [[ "$SPOKE_FILTER_SET" == "true" && -z "${checked_contexts// }" ]]; then
+        if [[ -z "$vendors" ]]; then
+            echo -e "    ${RED}Could not read the ManagedClusters${NC}"
+        elif [[ "$SPOKE_FILTER_SET" == "true" && -z "${checked_contexts// }" ]]; then
             echo -e "    ${YELLOW}No managed cluster mapped to spoke context '$SPOKE'${NC}"
         fi
         switch_context "$HUB_CONTEXT" &>/dev/null || log_warn "Failed to restore hub context — subsequent output may be incorrect"
@@ -659,8 +692,8 @@ show_status() {
 # Print the right-sizing state as one JSON object: mode, release, the MCO
 # mode annotation, the MCO CR feature flags, the AddOnDeploymentConfig
 # variables (MCOA mode), rs_config for both RS ConfigMaps (null when a
-# ConfigMap is missing; see status_rs_config_json) and profiles for every
-# profile ConfigMap in MCOA mode.
+# ConfigMap is missing; see status_rs_config_json), profiles for every
+# profile ConfigMap in MCOA mode, and vendor_overrides in MCOA mode.
 # Globals: loads STATUS_RENDERED_INTERVALS (status_load_manifestworks).
 # Stdout: the JSON object. Reads the cluster only.
 show_status_json() {
@@ -674,7 +707,7 @@ show_status_json() {
         -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
 
     local mcoa_active=false
-    if   release_is_50;                               then mcoa_active=true
+    if   release_is_5x;                               then mcoa_active=true
     elif release_is_217 && [[ -n "$annotation" ]];    then mcoa_active=true
     fi
 
@@ -683,6 +716,13 @@ show_status_json() {
     local profile_reports='null'
     if [[ "$mcoa_active" == true ]]; then
         profile_reports=$(status_profile_reports)
+    fi
+
+    # MCOA mode: the clusters that carry a vendor override, [] when none, null
+    # when the ManagedClusters could not be read. MCO mode: null.
+    local vendor_overrides='null' vendors
+    if [[ "$mcoa_active" == true ]] && vendors=$(mc_vendor_json); then
+        vendor_overrides=$(jq -c '[.[] | select(.override != null or .trigger != null)]' <<< "$vendors")
     fi
 
     ns_adc="null"; virt_adc="null"
@@ -714,6 +754,7 @@ show_status_json() {
         --argjson ns_config "$ns_config_json" \
         --argjson virt_config "$virt_config_json" \
         --argjson profiles "$profile_reports" \
+        --argjson vendor_overrides "$vendor_overrides" \
         '{
             mode: $mode,
             release: $release,
@@ -730,7 +771,8 @@ show_status_json() {
                 namespace: $ns_config,
                 virtualization: $virt_config
             },
-            profiles: $profiles
+            profiles: $profiles,
+            vendor_overrides: $vendor_overrides
         }'
 }
 

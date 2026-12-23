@@ -78,7 +78,7 @@ Strictly read-only — never modifies cluster state.
 Options:
   --verbose              Show all checks including PASS (default: only WARN/FAIL)
   --quick                Hub only — skip Section 4 (Cluster Connectivity)
-  --release 2.16|2.17|5.0  ACM release (auto-detected from MCH if not specified)
+  --release 2.16|2.17|5.0|5.1  ACM release (auto-detected from MCH if not specified)
   -h, --help             Show this help
 
 Sections:
@@ -102,8 +102,8 @@ parse_args() {
             --quick)   QUICK=true; shift ;;
             --release)
                 RS_RELEASE="${2:-}"
-                [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || {
-                    log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+                [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || {
+                    log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
                 shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
@@ -584,9 +584,46 @@ check_klusterletaddonconfig() {
 # Section 5: Right-Sizing
 # =============================================================================
 
+# Check the right-sizing ConfigMaps and what delivers the rules: Policies in MCO
+# mode, the PrometheusRules in every cluster's ManifestWorks in MCOA mode. MCOA
+# renders them for OpenShift clusters only, so each of these is an issue: an
+# OpenShift cluster without rules, another cluster with rules, a vendor override,
+# a failed read. Vendor overrides are listed in MCOA mode even when MCO is not
+# Ready or RS is off: a leftover override changes what MCOA renders once RS is on.
 check_rs_resources() {
+    # Delivery mode: MCOA on 5.x; on 2.17 when the MCO CR has the
+    # right-sizing-capable annotation.
+    local rs_mode="mco"
+    if release_is_5x; then
+        rs_mode="mcoa"
+    else
+        local annotation
+        annotation=$($KUBE_CLI get mco "$MCO_NAME" \
+            -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
+            --request-timeout=10s 2>/dev/null || echo "")
+        if [[ -n "$annotation" ]]; then rs_mode="mcoa"; fi
+    fi
+
+    # With an override, an OpenShift cluster counts as another vendor below.
+    local vendors="" vendors_read=true override_lines="" override_line
+    if [[ "$rs_mode" == "mcoa" ]]; then
+        vendors=$(mc_vendor_json) || { vendors=""; vendors_read=false; }
+        override_lines=$(mc_vendor_override_lines "$vendors")
+        while IFS= read -r override_line; do
+            [[ -n "$override_line" ]] || continue
+            add_issue "WARN" "MCOA vendor override on ManagedCluster $override_line" \
+                "Lift it, unless a test is running:
+         $(mc_vendor_lift_hint "${override_line%%:*}")" \
+                "$MCOA_VENDOR_OVERRIDE_NOTE"
+        done <<< "$override_lines"
+    fi
+    local vendors_unread_fix="Check the hub API and your access, then run cluster-diagnose again:
+         oc get managedcluster"
+
     if [[ "$MCO_READY" != "true" ]]; then
         record_skip "RS resources: MCO not Ready (skipped)"
+        [[ "$vendors_read" == "true" ]] || \
+            add_issue "WARN" "MCOA vendor overrides: could not read the ManagedClusters" "$vendors_unread_fix"
         return
     fi
 
@@ -600,6 +637,8 @@ check_rs_resources() {
 
     if [[ "$ns_enabled" != "true" && "$virt_enabled" != "true" ]]; then
         record_pass "RS: both features disabled"
+        [[ "$vendors_read" == "true" ]] || \
+            add_issue "WARN" "MCOA vendor overrides: could not read the ManagedClusters" "$vendors_unread_fix"
         return
     fi
 
@@ -614,18 +653,6 @@ check_rs_resources() {
         if ! resource_exists configmap rs-virt-config "$OBS_NAMESPACE" 2>/dev/null; then
             ((cm_issues++)) || true
         fi
-    fi
-
-    # Check delivery mechanism based on release
-    local rs_mode="mco"
-    if release_is_50; then
-        rs_mode="mcoa"
-    else
-        local annotation
-        annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-            -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
-            --request-timeout=10s 2>/dev/null || echo "")
-        if [[ -n "$annotation" ]]; then rs_mode="mcoa"; fi
     fi
 
     local delivery_issues=0
@@ -647,32 +674,47 @@ check_rs_resources() {
             record_pass "RS resources (MCO mode): ConfigMaps present, $policy_count Policy(s)"
         fi
     else
-        # MCOA mode — check ManifestWork PrometheusRules
-        local mc_list mw_pr_total=0
-        mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
-            --request-timeout=10s 2>/dev/null || echo "")
-        for mc in $mc_list; do
-            local pr_count
-            pr_count=$($KUBE_CLI get manifestwork -n "$mc" -o json \
-                --request-timeout=10s 2>/dev/null | python3 -c "
-import sys,json
-mws=json.load(sys.stdin).get('items',[])
-total=0
-for mw in mws:
-    for m in mw.get('spec',{}).get('workload',{}).get('manifests',[]):
-        if m.get('kind')=='PrometheusRule' and 'acm-rs' in m.get('metadata',{}).get('name',''):
-            total+=1
-print(total)
-" 2>/dev/null || echo "0")
-            ((mw_pr_total += pr_count)) || true
+        # MCOA mode — check the ManifestWork PrometheusRules of every cluster
+        local mc rule_names mw_pr_total=0 unreadable="" not_read="" without_rules="" unexpected_rules=""
+        [[ "$vendors_read" == "true" ]] || unreadable="the ManagedClusters"
+        for mc in $(jq -r '.[].name' <<< "$vendors"); do
+            # After one failed read the others are named, not read: on a sick
+            # hub each read can take ~94 s (kube_retry with a 20 s timeout).
+            if [[ -n "$unreadable" ]]; then
+                not_read+="${not_read:+, }$mc"
+                continue
+            fi
+            # A failed read is not "no rules".
+            if ! rule_names=$(mcoa_rs_rule_names "$mc"); then
+                unreadable="the ManifestWorks of $mc"
+            elif [[ -n "$rule_names" ]]; then
+                ((mw_pr_total += $(wc -l <<< "$rule_names"))) || true
+                [[ "$(mc_vendor_of "$vendors" "$mc")" != "non-openshift" ]] || unexpected_rules+=" $mc"
+            elif [[ "$(mc_vendor_of "$vendors" "$mc")" == "openshift" ]]; then
+                without_rules+=" $mc"
+            fi
         done
+        [[ -z "$not_read" ]] || unreadable+=" (not read after that: $not_read)"
 
-        if [[ $cm_issues -gt 0 || $mw_pr_total -eq 0 ]]; then
-            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, $mw_pr_total ManifestWork PrometheusRule(s)" \
+        if [[ -n "$unreadable" ]]; then
+            add_issue "WARN" "RS resources (MCOA mode): could not read $unreadable" \
+                "Check the hub API and your access, then run cluster-diagnose again:
+         oc get managedcluster && oc get manifestwork -A"
+        fi
+        if [[ -n "$unexpected_rules" ]]; then
+            add_issue "WARN" "RS resources (MCOA mode): PrometheusRules rendered for non-OpenShift clusters:$unexpected_rules" \
+                "MCOA should render none there. Look for render errors in its log:
+         oc logs -n $OBS_NAMESPACE deployment/multicluster-observability-addon-manager --tail=100"
+        fi
+        if [[ $cm_issues -gt 0 || -n "$without_rules" ]]; then
+            add_issue "WARN" "RS resources (MCOA mode): $cm_issues ConfigMap(s) missing, OpenShift clusters without PrometheusRules:${without_rules:- none}" \
                 "Restart MCOA addon manager:
-         oc rollout restart deployment/multicluster-observability-addon-manager -n open-cluster-management-observability"
-        else
-            record_pass "RS resources (MCOA mode): ConfigMaps present, $mw_pr_total ManifestWork PrometheusRule(s)"
+         oc rollout restart deployment/multicluster-observability-addon-manager -n open-cluster-management-observability" \
+                "A cluster that placementConfiguration in the RS ConfigMaps leaves out has no rules on purpose."
+        elif [[ -z "$unreadable$unexpected_rules" && ( $mw_pr_total -gt 0 || -z "$override_lines" ) ]]; then
+            local none_note=""
+            [[ $mw_pr_total -gt 0 ]] || none_note=" (no OpenShift ManagedCluster; MCOA renders none)"
+            record_pass "RS resources (MCOA mode): ConfigMaps present, $mw_pr_total ManifestWork PrometheusRule(s)$none_note"
         fi
     fi
 }

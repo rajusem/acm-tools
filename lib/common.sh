@@ -102,21 +102,19 @@ wait_with_message() {
 
 # Retry a command on transient API server errors (connection lost, timeout, etc.)
 # Usage: kube_retry <command...>
-# Stdout passes through unchanged (safe in pipes). Retries up to 3 times with
-# exponential backoff (2s, 4s, 8s) when stderr contains transient error patterns.
+# Retries up to 3 times with exponential backoff (2s, 4s, 8s) when stderr contains
+# transient error patterns. Prints the stdout of the last try only, when it has ended
+# (safe in pipes): a list read with -o json prints an empty list before it fails, and
+# the caller would get two JSON documents. So a long command such as rollout status
+# shows no progress while it runs.
 kube_retry() {
-    local max_retries=3 attempt=0 rc=0
+    local max_retries=3 attempt=0 rc=0 out=""
     local stderr_file
     stderr_file=$(mktemp) || return 1
     while true; do
-        "$@" 2>"$stderr_file"
-        rc=$?
-        if [[ $rc -eq 0 ]]; then
-            cat "$stderr_file" >&2
-            rm -f "$stderr_file"
-            return 0
-        fi
-        if grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset' "$stderr_file" 2>/dev/null; then
+        rc=0
+        out=$("$@" 2>"$stderr_file") || rc=$?
+        if [[ $rc -ne 0 ]] && grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
             attempt=$((attempt + 1))
             if [[ $attempt -le $max_retries ]]; then
                 local delay=$((2 ** attempt))
@@ -125,6 +123,7 @@ kube_retry() {
                 continue
             fi
         fi
+        [[ -z "$out" ]] || printf '%s\n' "$out"
         cat "$stderr_file" >&2
         rm -f "$stderr_file"
         return $rc
@@ -144,7 +143,7 @@ kube_apply_json() {
         if [[ $rc -eq 0 ]]; then
             cat "$stderr_file" >&2; rm -f "$stderr_file"; return 0
         fi
-        if grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset' "$stderr_file" 2>/dev/null; then
+        if grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
             attempt=$((attempt + 1))
             if [[ $attempt -le $max_retries ]]; then
                 local delay=$((2 ** attempt))
@@ -769,6 +768,150 @@ release_is_50()  { [[ "$RS_RELEASE" == "5.0"  ]]; }
 release_is_5x()  { [[ "$RS_RELEASE" == 5.* ]]; }
 release_is_217() { [[ "$RS_RELEASE" == "2.17" ]]; }
 release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }
+
+# ── MCOA vendor (OpenShift or not) ──
+# MCOA renders right-sizing PrometheusRules for OpenShift clusters only, so a
+# non-OpenShift cluster with none is correct. rs-e2e, rs-status, rs-mode-switch,
+# rs-collect-must-gather and cluster-diagnose all decide the vendor with MCOA_VENDOR_JQ.
+
+# The vendor override annotation key. MCOA hardcodes it
+# (VendorOverrideAnnotationKey), so it is a constant rather than a config.sh
+# setting: any other key would be ignored by MCOA. MCOA_VENDOR_JQ below spells
+# the same key literally; keep the two in step.
+MCOA_VENDOR_OVERRIDE_ANNOTATION="mcoa-override-vendor"
+
+# Throwaway label rs-e2e phase 9f sets (to a new value each run) beside the
+# override annotation, because the ACM 2.17 and 5.0 MCOA re-renders on label changes
+# only. A constant, not a config.sh setting: a later run finds the overrides a
+# killed run left behind by this label, so it must be the same in every run.
+VENDOR_TRIGGER_LABEL="rs-e2e-vendor-trigger"
+
+# IsOpenShiftVendor (MCOA internal/addon/common/managedcluster.go): a non-empty
+# mcoa-override-vendor annotation decides; otherwise the vendor label, the
+# openshiftVersion label or the id.openshift.io claim. Shared by the
+# target-scoped checks of rs-e2e phases 10b-10d, by mc_openshift_names, by
+# rs-e2e phase 9f and by mc_vendor_json, so an override is understood
+# everywhere.
+# Input: an object with .labels, .annotations and .claims.
+MCOA_VENDOR_JQ='
+def is_openshift:
+    (.annotations["mcoa-override-vendor"] // "") as $override |
+    if $override != "" then $override == "OpenShift"
+    else .labels.vendor == "OpenShift" or (.labels | has("openshiftVersion")) or
+        any(.claims[]; .name == "id.openshift.io")
+    end;
+'
+
+# Every ManagedCluster as MCOA sees its vendor, with any vendor override on it.
+# Stdout: a JSON array of {name, openshift, override, trigger}: override is the
+#   mcoa-override-vendor annotation (null when absent or empty: MCOA ignores an
+#   empty one) and trigger the rs-e2e-vendor-trigger label (null when absent).
+# Returns: 0 read; 1 the read or jq failed (nothing printed). A failed read must
+#   not look like an empty fleet, or every 0-rule cluster would pass as expected.
+mc_vendor_json() {
+    local json
+    json=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get managedcluster -o json --request-timeout=20s) || return 1
+    mc_vendor_json_from "$json"
+}
+
+# mc_vendor_json for a ManagedCluster list already read (a must-gather bundle).
+# Args: the list as JSON. Stdout and returns: as mc_vendor_json.
+mc_vendor_json_from() {
+    local out
+    [[ -n "$1" ]] || return 1
+    out=$(jq -c --arg a "$MCOA_VENDOR_OVERRIDE_ANNOTATION" --arg l "$VENDOR_TRIGGER_LABEL" "$MCOA_VENDOR_JQ"'
+        [.items[] |
+         {name: .metadata.name, labels: (.metadata.labels // {}),
+          annotations: (.metadata.annotations // {}),
+          claims: (.status.clusterClaims // [])} |
+         {name, openshift: is_openshift, trigger: .labels[$l],
+          override: (.annotations[$a] | if . == "" then null else . end)}]
+    ' <<< "$1" 2>/dev/null) || return 1
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
+# The vendor of one cluster in an mc_vendor_json result.
+# Args: the mc_vendor_json output (empty when that read failed), cluster name.
+# Stdout: openshift, non-openshift, or unknown (not read, or not in the list).
+mc_vendor_of() {
+    local vendor
+    [[ -n "$1" ]] || { echo "unknown"; return 0; }
+    vendor=$(jq -r --arg n "$2" 'first(.[] | select(.name == $n) |
+        if .openshift then "openshift" else "non-openshift" end) // "unknown"' <<< "$1" 2>/dev/null) || vendor=""
+    echo "${vendor:-unknown}"
+}
+
+# The vendor overrides in an mc_vendor_json result, one line per cluster that
+# carries the annotation or the trigger label:
+#   <name>: mcoa-override-vendor=<value> rs-e2e-vendor-trigger=<value>
+# The trigger label comes from rs-e2e phase 9f, which has not lifted it (yet).
+# The annotation is free text that the spoke's own agent may write, and the
+# tools print it (some with echo -e) next to a command to copy. So every
+# character outside a small set becomes "?": no value can start a new line, send
+# an escape sequence or change that command.
+# Args: the mc_vendor_json output. Stdout: the lines (empty when none).
+mc_vendor_override_lines() {
+    [[ -n "$1" ]] || return 0
+    jq -r --arg a "$MCOA_VENDOR_OVERRIDE_ANNOTATION" --arg l "$VENDOR_TRIGGER_LABEL" '
+        .[] | select(.override != null or .trigger != null) |
+        .name + ":" +
+        (if .override != null then " " + $a + "=" + (.override | tostring) else "" end) +
+        (if .trigger != null then " " + $l + "=" + (.trigger | tostring) else "" end) |
+        gsub("[^A-Za-z0-9 ._:=/-]"; "?")
+    ' <<< "$1" 2>/dev/null
+}
+
+# What to know about these overrides, for the tools to print below them.
+MCOA_VENDOR_OVERRIDE_NOTE="The $VENDOR_TRIGGER_LABEL label comes from rs-e2e phase 9f, which has not lifted its override (yet). On ACM 2.17 and 5.0, lifting an override without that label can take up to 10 minutes: its MCOA re-renders at once on label changes only."
+
+# Merge patch for the vendor override: with a vendor and a trigger value it sets
+# the annotation and the trigger label; with no args it removes both. Both keys
+# always change in the same write (see set_vendor_override in rs-e2e).
+# Args: [vendor, trigger value]. Stdout: the patch JSON.
+# The args are optional on purpose: rs-e2e passes them to set the override and
+# mc_vendor_lift_hint passes none to lift it. shellcheck sees only the call here.
+# shellcheck disable=SC2120
+vendor_override_patch() {
+    jq -cn --arg a "$MCOA_VENDOR_OVERRIDE_ANNOTATION" --arg l "$VENDOR_TRIGGER_LABEL" \
+        --arg v "${1:-}" --arg t "${2:-}" --argjson set "$#" '
+        {metadata: {annotations: {($a): (if $set > 0 then $v else null end)},
+                    labels: {($l): (if $set > 0 then $t else null end)}}}'
+}
+
+# The command that lifts the vendor override from one ManagedCluster.
+# Args: cluster name, [hub context: $HUB_CONTEXT when not given; "" for a
+#   command with no --context, when the hub is not the one here, as in an
+#   offline analysis of a must-gather bundle].
+# Stdout: the command line, for the user to run.
+mc_vendor_lift_hint() {
+    local context="${2-$HUB_CONTEXT}" context_flag=""
+    [[ -z "$context" ]] || context_flag=$(printf ' --context=%q' "$context")
+    # No args to vendor_override_patch on purpose: the patch lifts both keys.
+    # shellcheck disable=SC2119
+    printf '%s%s patch managedcluster %q --type=merge -p '\''%s'\''\n' \
+        "${KUBE_CLI:-oc}" "$context_flag" "$1" "$(vendor_override_patch)"
+}
+
+# jq filter: the right-sizing PrometheusRule names in one ManifestWork, one per
+# output. workload.manifests only: manifestConfigs names every RS rule of the
+# release, deployed or not. Used by mcoa_rs_rule_names and rs-collect-must-gather.
+MCOA_RS_RULE_NAMES_JQ='.spec.workload.manifests[]? | select(.kind == "PrometheusRule") | .metadata.name | select(test("acm-rs"))'
+
+# The right-sizing PrometheusRule names in one cluster's MCOA addon
+# ManifestWorks (MCOA_RS_RULE_NAMES_JQ).
+# Args: cluster name (its namespace on the hub).
+# Stdout: rule names, one per line (empty when MCOA renders none).
+# Returns: 0 read; 1 the ManifestWork read or jq failed. A failed read must not
+#   come back as "no rules".
+mcoa_rs_rule_names() {
+    local raw
+    raw=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -n "$1" -o json --request-timeout=20s) || return 1
+    [[ -n "$raw" ]] || return 1
+    jq -r --arg pattern "$MCOA_MW_PATTERN" \
+        '.items[] | select(.metadata.name | contains($pattern)) | '"$MCOA_RS_RULE_NAMES_JQ" \
+        <<< "$raw" 2>/dev/null || return 1
+}
 
 # Load config at source time (safe — no CLI dependency).
 # CLI detection is deferred to init_acm_tools so --help works without oc/kubectl.

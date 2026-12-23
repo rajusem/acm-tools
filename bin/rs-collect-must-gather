@@ -33,13 +33,14 @@ usage() {
     echo "  --analyze          Run analysis after collection"
     echo ""
     echo "Usage (analyze):"
-    echo "  $(basename "$0") analyze <must-gather-dir>"
+    echo "  $(basename "$0") analyze [--release 2.16|2.17|5.0|5.1] <must-gather-dir>"
     echo ""
     echo "Collects:"
     echo "  - MCO operator logs"
     echo "  - MCOA addon manager logs"
     echo "  - Right-sizing resources (ConfigMaps, Policies, Placements)"
-    echo "  - ManifestWork content"
+    echo "  - ManifestWork content (Secret values replaced)"
+    echo "  - ManagedClusters (vendor labels and claim, vendor overrides; no cluster URLs)"
     echo "  - AddOnDeploymentConfig state"
     echo "  - MCO CR annotations"
     echo "  - Events from observability namespace"
@@ -70,6 +71,105 @@ must_gather_unreadable_manifestworks() {
         must_gather_json "$file" >/dev/null || unreadable+="${unreadable:+ }$(basename "$file")"
     done
     printf '%s\n' "$unreadable"
+}
+
+# Number of right-sizing PrometheusRules in one collected ManifestWork snapshot
+# (MCOA_RS_RULE_NAMES_JQ). Grepping the whole file for "acm-rs" would match every
+# MCOA ManifestWork: on 5.x spec.manifestConfigs names every RS rule.
+# Args: snapshot path. Stdout: the count.
+# Returns: 0 counted; 1 the snapshot is not readable JSON.
+must_gather_mw_rule_count() {
+    local json
+    json=$(must_gather_json "$1") || return 1
+    jq "[$MCOA_RS_RULE_NAMES_JQ] | length" <<< "$json" 2>/dev/null || return 1
+}
+
+# The mc_vendor_json view of the ManagedClusters in the bundle.
+# Args: bundle directory. Stdout: the JSON array.
+# Returns: 0 read; 1 not collected (a bundle from before this file was
+#   collected) or unreadable.
+must_gather_vendor_json() {
+    local json
+    json=$(must_gather_json "$1/hub/resources/managedclusters.json") || return 1
+    mc_vendor_json_from "$json"
+}
+
+# The ManagedCluster list for the bundle, as an allow-list of what the analysis
+# needs: names, labels (their values cannot hold a URL), the vendor override
+# annotation, the id.openshift.io claim, and the type, status, reason and time of
+# each condition. All else can hold a cluster URL or a mirror host: the spec (API
+# URL and CA bundle), other claims (API, console and OAuth URLs), other
+# annotations (image registries, the last-applied copy of the spec) and condition
+# messages (a failed import quotes the API URL).
+# Stdout: the list as JSON. Stderr: a line saying so when it fails, so that a
+#   failed snapshot always leaves managedclusters.json.stderr in the bundle.
+# Returns: 0 read; 1 the read or jq failed.
+must_gather_read_managedclusters() {
+    local json
+    json=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get managedcluster -o json --request-timeout=20s) &&
+    jq --arg a "$MCOA_VENDOR_OVERRIDE_ANNOTATION" '{apiVersion, kind, items: [.items[] | {apiVersion, kind,
+        metadata: {name: .metadata.name, labels: (.metadata.labels // {}),
+                   annotations: ((.metadata.annotations // {}) | with_entries(select(.key == $a)))},
+        status: {clusterClaims: [(.status.clusterClaims // [])[] | select(.name == "id.openshift.io")],
+                 conditions: [(.status.conditions // [])[] | {type, status, reason, lastTransitionTime}]}}]}' \
+        <<< "$json" && return 0
+    echo "Could not read the ManagedClusters, so no ManifestWork was collected" >&2
+    return 1
+}
+
+# Why must_gather_vendor_json has no answer for a bundle: the snapshot is not
+# readable, its collection failed, or the bundle never had one (an older bundle).
+# Args: bundle directory. Stdout: the reason.
+must_gather_vendor_gap() {
+    local file="hub/resources/managedclusters.json"
+    if [[ -e "$1/$file" ]]; then
+        echo "$file is not readable JSON"
+    elif [[ -e "$1/$file.stderr" ]]; then
+        echo "the ManagedClusters could not be collected, see $file.stderr"
+    else
+        echo "the bundle has no $file"
+    fi
+}
+
+# One ManifestWork for the bundle, with the values of every Secret in it
+# replaced: with metrics, logging or tracing on, MCOA ships credentials in its
+# ManifestWorks (the hub client key, for one), and the bundle is made to be shared.
+# MCOA copies the annotations of the source Secret too, so a Secret made with
+# "oc apply" brings its values once more in the last-applied annotation, which
+# is dropped.
+# Args: the ManifestWork as "oc get -o name" prints it, its namespace.
+# Stdout: the object as JSON. Returns: 0 read; 1 the read or jq failed.
+must_gather_read_manifestwork() {
+    local json
+    json=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get "$1" -n "$2" -o json --request-timeout=20s) || return 1
+    jq '(.spec.workload.manifests[]? | select(.kind == "Secret")) |=
+        (del(.metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]) |
+         (.data, .stringData | select(type == "object")) |= map_values("REDACTED"))' <<< "$json"
+}
+
+# The vendor (as mc_vendor_of) of the cluster the bundle's spoke/ folder came
+# from. SUMMARY.txt names its ManagedCluster; without that line (an older bundle,
+# or a spoke whose klusterlet could not be read) only its kube context, which
+# mc_to_context maps with the settings of whoever runs analyze.
+# Args: bundle directory, mc_vendor_json output (empty when not collected).
+# Stdout: openshift, non-openshift or unknown.
+must_gather_spoke_vendor() {
+    local context name
+    name=$(sed -n 's/^Spoke ManagedCluster: //p' "$1/SUMMARY.txt" 2>/dev/null || true)
+    if [[ -n "$name" ]]; then
+        mc_vendor_of "$2" "$name"
+        return 0
+    fi
+    context=$(sed -n 's/^Spoke context: //p' "$1/SUMMARY.txt" 2>/dev/null || true)
+    if [[ -n "$context" && -n "$2" ]]; then
+        for name in $(jq -r '.[].name' <<< "$2" 2>/dev/null || true); do
+            if [[ "$(mc_to_context "$name")" == "$context" ]]; then
+                mc_vendor_of "$2" "$name"
+                return 0
+            fi
+        done
+    fi
+    echo "unknown"
 }
 
 # Print the prometheusRuleConfig blob of a right-sizing ConfigMap in the bundle.
@@ -277,9 +377,9 @@ analyze_profile_snapshots() {
 }
 
 # Analyze a collected bundle offline: operator health, ADC consistency,
-# mode-specific resources, spoke PrometheusRules, log errors, ConfigMap
-# presence, evaluation intervals (MCOA mode), percentile profiles, and events,
-# then a summary.
+# mode-specific resources, vendor overrides (MCOA mode), spoke PrometheusRules,
+# log errors, ConfigMap presence, evaluation intervals (MCOA mode), percentile
+# profiles, and events, then a summary.
 # Args: bundle directory.
 # Stdout: the report.
 # Returns: 1 when the directory does not exist; otherwise 0 (findings are
@@ -310,7 +410,7 @@ do_analyze() {
             grep "right-sizing-capable" | awk '{print $2}' || true)
 
         local mcoa_active=false
-        if   release_is_50;                               then mcoa_active=true
+        if   release_is_5x;                               then mcoa_active=true
         elif release_is_217 && [[ -n "$annotation" ]];    then mcoa_active=true
         fi
 
@@ -445,6 +545,13 @@ do_analyze() {
     local rs_active=false
     [[ "$ns_enabled" == "true" || "$virt_enabled" == "true" ]] && rs_active=true
 
+    # MCOA renders RS PrometheusRules for OpenShift clusters only, so the checks
+    # below need the vendors (empty without a readable ManagedCluster snapshot).
+    local vendors="" mc_file="$dir/hub/resources/managedclusters.json"
+    if [[ "$mode" == "mcoa" ]]; then
+        vendors=$(must_gather_vendor_json "$dir") || vendors=""
+    fi
+
     if [[ "$mode" == "mco" && "$rs_active" == "true" ]]; then
         # MCO mode — should have Policies
         local policies_file="$dir/hub/resources/policies.yaml"
@@ -467,13 +574,21 @@ do_analyze() {
         fi
 
         # MCO mode should NOT have ManifestWork PrometheusRules
-        local mw_count=0
+        local mw_count=0 mw_unreadable=0 rule_count
         for mw_file in "$dir"/hub/manifests/*.json; do
             [[ -f "$mw_file" ]] || continue
-            if grep -q "acm-rs" "$mw_file" 2>/dev/null; then
+            if ! rule_count=$(must_gather_mw_rule_count "$mw_file"); then
+                ((mw_unreadable++)) || true
+                continue
+            fi
+            if [[ "$rule_count" -gt 0 ]]; then
                 ((mw_count++)) || true
             fi
         done
+        if [[ "$mw_unreadable" -gt 0 ]]; then
+            log_warn "$mw_unreadable ManifestWork snapshot(s) are not readable JSON; stale-rule check is incomplete"
+            ((warnings++)) || true
+        fi
         if [[ "$mw_count" -gt 0 ]]; then
             log_warn "Found $mw_count ManifestWork(s) with RS PrometheusRules in MCO mode (stale MCOA resources?)"
             ((warnings++)) || true
@@ -484,26 +599,75 @@ do_analyze() {
         # MCOA mode — uses in-memory predicate evaluation (no Placement CRs)
         log_info "MCOA mode: cluster selection uses in-memory predicate evaluation"
 
-        # Check ManifestWork PrometheusRules
-        local mw_with_rs=0
-        local mw_total=0
+        # Check ManifestWork PrometheusRules, per ManagedCluster. Without vendors
+        # only a bundle with no rules at all is an error. A cluster with a
+        # <cluster>.not-collected marker (its ManifestWorks could not all be
+        # read) counts as seen: its rule count is unknown, not zero.
+        local mw_with_rs=0 mw_total=0 mw_unreadable=0 rule_count mc seen=" " without_rules="" unexpected_rules=""
+        local marker not_collected="" markers=""
+        for marker in "$dir"/hub/manifests/*.not-collected; do
+            [[ -f "$marker" ]] || continue
+            mc=$(basename "$marker" .not-collected)
+            seen+="$mc "
+            not_collected+=" $mc"
+            markers+="${markers:+, }hub/manifests/$mc.not-collected"
+        done
         for mw_file in "$dir"/hub/manifests/*.json; do
             [[ -f "$mw_file" ]] || continue
             ((mw_total++)) || true
-            if grep -q "acm-rs" "$mw_file" 2>/dev/null; then
+            mc=$(basename "$mw_file"); mc="${mc%%_*}"   # <ManagedCluster>_<ManifestWork>.json
+            if ! rule_count=$(must_gather_mw_rule_count "$mw_file"); then
+                ((mw_unreadable++)) || true
+                seen+="$mc "
+            elif [[ "$rule_count" -gt 0 ]]; then
                 ((mw_with_rs++)) || true
+                seen+="$mc "
+                [[ "$(mc_vendor_of "$vendors" "$mc")" != "non-openshift" ]] || unexpected_rules+=" $mc"
             fi
         done
-        if [[ "$mw_total" -gt 0 ]]; then
-            if [[ "$mw_with_rs" -gt 0 ]]; then
-                log_success "ManifestWorks with RS PrometheusRules: $mw_with_rs/$mw_total"
+        for mc in $(jq -r '.[] | select(.openshift) | .name' <<< "$vendors"); do
+            [[ "$seen" == *" $mc "* ]] || without_rules+=" $mc"
+        done
+        if [[ "$mw_unreadable" -gt 0 ]]; then
+            log_warn "$mw_unreadable ManifestWork snapshot(s) are not readable JSON; RS PrometheusRule count is incomplete"
+            ((warnings++)) || true
+        fi
+        # While a cluster is not collected, the bundle cannot show that no rule
+        # is deployed: only the per-cluster findings apply.
+        local per_cluster=true
+        if [[ -n "$not_collected" ]]; then
+            log_warn "ManifestWorks not collected for:$not_collected (see $markers); RS PrometheusRule count is incomplete"
+            ((warnings++)) || true
+        elif [[ "$mw_total" -eq 0 ]]; then
+            per_cluster=false
+            if [[ ! -e "$mc_file" && -e "$mc_file.stderr" ]]; then
+                log_warn "ManifestWorks not collected: the ManagedCluster list failed, see hub/resources/managedclusters.json.stderr"
+                ((warnings++)) || true
+            else
+                log_error "No ManifestWorks collected (MCOA may not be reconciling)"
+                ((findings++)) || true
+            fi
+        elif [[ "$mw_with_rs" -eq 0 && "$mw_unreadable" -eq 0 ]]; then
+            per_cluster=false
+            if [[ -n "$vendors" && -z "$without_rules" ]]; then
+                log_info "No ManifestWorks contain RS PrometheusRules: no ManagedCluster is OpenShift (MCOA renders none)"
             else
                 log_error "No ManifestWorks contain RS PrometheusRules (RS enabled but not deployed)"
                 ((findings++)) || true
             fi
-        else
-            log_error "No ManifestWorks collected (MCOA may not be reconciling)"
-            ((findings++)) || true
+        fi
+        if [[ "$per_cluster" == "true" ]]; then
+            if [[ "$mw_with_rs" -gt 0 ]]; then
+                log_success "ManifestWorks with RS PrometheusRules: $mw_with_rs/$mw_total"
+            fi
+            if [[ -n "$without_rules" ]]; then
+                log_warn "OpenShift clusters without RS PrometheusRules in the bundle:$without_rules (right only when placementConfiguration in the RS ConfigMaps leaves them out)"
+                ((warnings++)) || true
+            fi
+            if [[ -n "$unexpected_rules" ]]; then
+                log_warn "Non-OpenShift clusters with RS PrometheusRules in the bundle:$unexpected_rules (MCOA should render none)"
+                ((warnings++)) || true
+            fi
         fi
 
         # Check for observedGeneration lag
@@ -530,6 +694,32 @@ do_analyze() {
         fi
     fi
 
+    # MCOA vendor overrides: MCOA renders an overridden cluster for the vendor
+    # named, not its real one (no RS PrometheusRules unless "OpenShift"). The
+    # lift commands have no --context: the hub context here (HUB_CONTEXT) is the
+    # analyst's, which need not be the hub the bundle came from.
+    if [[ "$mode" == "mcoa" ]]; then
+        local override_lines override_line
+        override_lines=$(mc_vendor_override_lines "$vendors")
+        if [[ -n "$override_lines" ]]; then
+            log_warn "MCOA vendor overrides found (MCOA renders these clusters for the vendor named):"
+            while IFS= read -r override_line; do
+                echo "    $override_line"
+                echo "      lift: $(mc_vendor_lift_hint "${override_line%%:*}" "")"
+            done <<< "$override_lines"
+            log_info "  Run the lift commands against the hub this bundle came from."
+            log_info "  $MCOA_VENDOR_OVERRIDE_NOTE"
+            ((warnings++)) || true
+        elif [[ -n "$vendors" ]]; then
+            log_success "MCOA vendor overrides: none"
+        elif [[ -e "$mc_file" || -e "$mc_file.stderr" ]]; then
+            log_warn "Vendors and vendor overrides not checked: $(must_gather_vendor_gap "$dir")"
+            ((warnings++)) || true
+        else
+            log_info "Vendors and vendor overrides not checked: $(must_gather_vendor_gap "$dir")"
+        fi
+    fi
+
     # =====================================================================
     # Check 4: Spoke PrometheusRules
     # =====================================================================
@@ -538,21 +728,36 @@ do_analyze() {
         echo ""
         log_step "Spoke PrometheusRules"
 
-        local ns_pr virt_pr
+        local ns_pr virt_pr spoke_vendor="unknown"
         ns_pr=$(grep "acm-rs-namespace" "$spoke_pr_file" 2>/dev/null || true)
         virt_pr=$(grep "acm-rs-virt" "$spoke_pr_file" 2>/dev/null || true)
+        # MCOA renders no RS PrometheusRules for a non-OpenShift spoke. An
+        # unknown vendor counts as OpenShift, as in the ManifestWork check.
+        if [[ "$mode" == "mcoa" ]]; then
+            spoke_vendor=$(must_gather_spoke_vendor "$dir" "$vendors")
+        fi
 
         if [[ "$ns_enabled" == "true" ]]; then
-            if [[ -n "$ns_pr" ]]; then
+            if [[ -n "$ns_pr" && "$spoke_vendor" == "non-openshift" ]]; then
+                log_warn "Namespace PrometheusRule on spoke: exists (non-OpenShift: MCOA should render none)"
+                ((warnings++)) || true
+            elif [[ -n "$ns_pr" ]]; then
                 log_success "Namespace PrometheusRule on spoke: exists"
+            elif [[ "$spoke_vendor" == "non-openshift" ]]; then
+                log_info "Namespace PrometheusRule on spoke: none (non-OpenShift: MCOA renders none)"
             else
                 log_error "Namespace PrometheusRule on spoke: missing (namespace RS is enabled)"
                 ((findings++)) || true
             fi
         fi
         if [[ "$virt_enabled" == "true" ]]; then
-            if [[ -n "$virt_pr" ]]; then
+            if [[ -n "$virt_pr" && "$spoke_vendor" == "non-openshift" ]]; then
+                log_warn "Virtualization PrometheusRule on spoke: exists (non-OpenShift: MCOA should render none)"
+                ((warnings++)) || true
+            elif [[ -n "$virt_pr" ]]; then
                 log_success "Virtualization PrometheusRule on spoke: exists"
+            elif [[ "$spoke_vendor" == "non-openshift" ]]; then
+                log_info "Virtualization PrometheusRule on spoke: none (non-OpenShift: MCOA renders none)"
             else
                 log_error "Virtualization PrometheusRule on spoke: missing (virtualization RS is enabled)"
                 ((findings++)) || true
@@ -766,8 +971,8 @@ do_analyze() {
 # =============================================================================
 
 # Collect a diagnostic bundle: hub logs, resources and manifests, JSON
-# snapshots of the RS ConfigMaps and MCOA ManifestWorks for the analyzer, spoke
-# data unless skipped, and SUMMARY.txt.
+# snapshots of the RS ConfigMaps, the ManagedClusters and the MCOA ManifestWorks
+# for the analyzer, spoke data unless skipped, and SUMMARY.txt.
 # Args: output directory, spoke context, log line count, skip-spoke flag
 #   (true|false).
 # Globals: initializes the hub context and RS_RELEASE (detect_release).
@@ -897,6 +1102,10 @@ do_collect() {
     collect hub/resources/managedclusteraddons.txt \
         $KUBE_CLI get managedclusteraddon -A
 
+    log_substep "ManagedClusters (vendor labels and claim, vendor overrides)"
+    collect_json hub/resources/managedclusters.json must_gather_read_managedclusters || \
+        log_warn "Could not collect ManagedClusters, so no ManifestWorks either"
+
     log_substep "Pod status (MCO)"
     collect hub/resources/pods-acm.txt \
         $KUBE_CLI get pods -n "$ACM_NAMESPACE" -o wide
@@ -906,15 +1115,41 @@ do_collect() {
         $KUBE_CLI get pods -n "$OBS_NAMESPACE" -o wide
 
     # --- ManifestWorks ---
+    # A cluster whose ManifestWorks could not all be read gets a marker,
+    # hub/manifests/<cluster>.not-collected, that says what failed: analyze then
+    # reports its rule count as incomplete, not as "no RS PrometheusRules". A
+    # ManagedCluster name has no "_", so a marker cannot clash with a
+    # <cluster>_<ManifestWork>.json snapshot or its .stderr file.
+    # Args: cluster, what failed, [file with the stderr of the failed command].
+    mark_not_collected() {
+        local marker="hub/manifests/$1.not-collected"
+        {
+            echo "$2"
+            [[ ! -s "${3:-}" ]] || sed 's/^/    /' "$3"
+        } >> "$output_dir/$marker"
+        log_warn "$2, see $marker"
+    }
+
+    local mw_names listed list_err="$output_dir/hub/manifests/.manifestwork-list.stderr"
     log_substep "ManifestWorks (all spokes)"
-    for spoke_ns in $($KUBE_CLI get managedcluster -o name 2>/dev/null | sed 's|managedcluster.cluster.open-cluster-management.io/||'); do
-        for mw in $($KUBE_CLI get manifestwork -n "$spoke_ns" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
+    for spoke_ns in $(jq -r '.items[].metadata.name' "$output_dir/hub/resources/managedclusters.json" 2>/dev/null || true); do
+        listed=true
+        mw_names=$(kube_retry $KUBE_CLI --context="$HUB_CONTEXT" get manifestwork -n "$spoke_ns" \
+            -o name --request-timeout=20s 2> "$list_err") || listed=false
+        cat "$list_err" >&2
+        if [[ "$listed" != "true" ]]; then
+            mark_not_collected "$spoke_ns" "Could not list the ManifestWorks of $spoke_ns" "$list_err"
+            continue
+        fi
+        for mw in $(grep "$MCOA_MW_PATTERN" <<< "$mw_names" || true); do
             mw_basename=$(basename "$mw")
             collect_json "hub/manifests/${spoke_ns}_${mw_basename}.json" \
-                $KUBE_CLI get "$mw" -n "$spoke_ns" -o json || \
-                log_warn "Could not collect ManifestWork $spoke_ns/$mw_basename"
+                must_gather_read_manifestwork "$mw" "$spoke_ns" || \
+                mark_not_collected "$spoke_ns" "Could not collect ManifestWork $spoke_ns/$mw_basename" \
+                    "$output_dir/hub/manifests/${spoke_ns}_${mw_basename}.json.stderr"
         done
     done
+    rm -f "$list_err"
 
     # --- COO / Perses (MCOA mode) ---
     log_substep "COO CSV status"
@@ -965,10 +1200,20 @@ do_collect() {
     # =============================================================================
     # Spoke Cluster
     # =============================================================================
+    local spoke_cluster=""
     if [[ "$skip_spoke" == "false" ]]; then
         log_step "Collecting from spoke cluster: $spoke_context"
 
         if switch_context "$spoke_context"; then
+            # The ManagedCluster name for SUMMARY.txt. Without it, analyze can
+            # match the spoke only by its kube context (must_gather_spoke_vendor).
+            if ! spoke_cluster=$($KUBE_CLI get klusterlet klusterlet \
+                    -o jsonpath='{.spec.clusterName}' --request-timeout=10s 2>/dev/null) ||
+                [[ -z "$spoke_cluster" ]]; then
+                spoke_cluster=""
+                log_warn "Could not read the ManagedCluster name from the klusterlet on $spoke_context: SUMMARY.txt will not name it, so analyze matches the spoke by its kube context"
+            fi
+
             log_substep "PrometheusRules"
             collect spoke/prometheusrules.yaml \
                 $KUBE_CLI get prometheusrule -n openshift-monitoring -o yaml
@@ -1017,16 +1262,33 @@ do_collect() {
         echo "Collected: $(date)"
         echo "Hub context: $HUB_CONTEXT"
         echo "Spoke context: $spoke_context"
+        [[ -z "$spoke_cluster" ]] || echo "Spoke ManagedCluster: $spoke_cluster"
+        echo "ACM release: $RS_RELEASE${RS_MCH_VERSION:+ (MCH $RS_MCH_VERSION)}"
         echo ""
 
         # Mode
         annotation=$(grep -A10 "annotations:" "$output_dir/hub/resources/mco-cr.yaml" 2>/dev/null | \
             grep "right-sizing-capable" | awk '{print $2}' || echo "")
         local mcoa_active=false
-        if   release_is_50;                               then mcoa_active=true
+        if   release_is_5x;                               then mcoa_active=true
         elif release_is_217 && [[ -n "$annotation" ]];   then mcoa_active=true
         fi
         echo "Right-sizing mode: $(if [[ "$mcoa_active" == "true" ]]; then echo "MCOA"; else echo "MCO"; fi) (MCO CR annotation: $annotation)"
+
+        # Vendor overrides (MCOA renders an overridden cluster for the vendor named)
+        local summary_vendors summary_overrides
+        echo ""
+        if summary_vendors=$(must_gather_vendor_json "$output_dir"); then
+            summary_overrides=$(mc_vendor_override_lines "$summary_vendors")
+            if [[ -n "$summary_overrides" ]]; then
+                echo "MCOA vendor overrides:"
+                printf '%s\n' "$summary_overrides" | sed 's/^/  /'
+            else
+                echo "MCOA vendor overrides: none"
+            fi
+        else
+            echo "MCOA vendor overrides: unknown ($(must_gather_vendor_gap "$output_dir"))"
+        fi
 
         # RS state
         echo ""
@@ -1065,16 +1327,16 @@ case "${1:-}" in
         shift
         # Support --release before the directory so offline analysis works without a cluster
         if [[ "${1:-}" == "--release" ]]; then
-            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, or 5.0"; exit 1; }
+            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             RS_RELEASE="${2}"
-            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || { log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || { log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             shift 2
         fi
         if [[ $# -eq 0 ]]; then
-            log_error "Usage: $(basename "$0") analyze [--release 2.16|2.17|5.0] <must-gather-dir>"
+            log_error "Usage: $(basename "$0") analyze [--release 2.16|2.17|5.0|5.1] <must-gather-dir>"
             exit 1
         fi
-        [[ -z "$RS_RELEASE" ]] && log_warn "RS_RELEASE not set — use --release 2.16|2.17|5.0 for accurate MCOA analysis; defaulting to MCO classification"
+        [[ -z "$RS_RELEASE" ]] && log_warn "RS_RELEASE not set — use --release 2.16|2.17|5.0|5.1 for accurate MCOA analysis; defaulting to MCO classification"
         do_analyze "$1"
         exit 0
         ;;
@@ -1099,9 +1361,9 @@ while [[ $# -gt 0 ]]; do
         --skip-spoke) SKIP_SPOKE=true; shift ;;
         --analyze)    RUN_ANALYZE=true; shift ;;
         --release)
-            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, or 5.0"; exit 1; }
+            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             RS_RELEASE="${2}"
-            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || { log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || { log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             shift 2 ;;
         -h|--help)    usage; exit 0 ;;
         *) log_error "Unknown option: $1"; usage; exit 1 ;;

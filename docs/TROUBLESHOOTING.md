@@ -48,6 +48,8 @@ kubectl rollout restart deployment/multicluster-observability-addon-manager \
 
 **Fix**: If the `placementConfiguration` key in the config ConfigMaps has restrictive label selectors, verify that the target ManagedCluster objects have the required labels. If MCOA hasn't reconciled, restart the addon manager deployment.
 
+**Expected on a non-OpenShift cluster**: MCOA renders right-sizing PrometheusRules for OpenShift clusters only, and `rs-status` says so. If the cluster *is* OpenShift, look at the "MCOA vendor overrides" part of `rs-status`: a leftover `mcoa-override-vendor` annotation makes MCOA treat it as another vendor. Run the lift command printed there. The ACM 2.17 and 5.0 MCOA re-renders at once only when a label changes too: if the cluster has no `rs-e2e-vendor-trigger` label for the command to remove, the rules can take up to 10 minutes to come back.
+
 ## Evaluation interval not taking effect
 
 **Symptom**: `evaluationInterval` or `evaluationInterval1d` keeps reverting, or the rendered PrometheusRule groups remain at their defaults.

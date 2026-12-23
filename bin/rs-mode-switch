@@ -38,7 +38,7 @@ usage() {
 }
 
 get_current_mode() {
-    if release_is_50;  then echo "mcoa"; return; fi
+    if release_is_5x;  then echo "mcoa"; return; fi
     if release_is_216; then echo "mco";  return; fi
     local annotation
     annotation=$(get_resource_field mco "$MCO_NAME" "" \
@@ -60,7 +60,7 @@ get_rs_state() {
 }
 
 do_switch_mcoa() {
-    if release_is_50;  then log_info "ACM 5.0: Always MCOA — no switch needed"; return 0; fi
+    if release_is_5x;  then log_info "ACM ${RS_MCH_VERSION:-$RS_RELEASE}: Always MCOA — no switch needed"; return 0; fi
     if release_is_216; then log_error "ACM 2.16 does not support MCOA mode"; exit 1; fi
 
     local no_wait=false
@@ -251,7 +251,7 @@ do_switch_mcoa() {
 }
 
 do_switch_mco() {
-    if release_is_50;  then log_error "ACM 5.0 does not support MCO (Policy-based) mode"; exit 1; fi
+    if release_is_5x;  then log_error "ACM ${RS_MCH_VERSION:-$RS_RELEASE} does not support MCO (Policy-based) mode"; exit 1; fi
     if release_is_216; then log_info "ACM 2.16: Already MCO — no switch needed"; do_status; return 0; fi
 
     local no_wait=false
@@ -363,6 +363,11 @@ do_disable() {
     log_success "Right-sizing disabled in MCO CR"
 }
 
+# Print the right-sizing mode and state: MCO CR flags, AddOnDeploymentConfig
+# variables and addon specHash (MCOA mode), the Policies or, per cluster, the
+# ManifestWork PrometheusRules with any vendor override, ConfigMaps, and
+# COO/Perses (MCOA mode with right-sizing on).
+# Stdout: the report (errors go to stderr). Reads the cluster only.
 do_status() {
     if ! resource_exists mco "$MCO_NAME"; then
         log_step "Right-Sizing Status"
@@ -414,6 +419,7 @@ do_status() {
     fi
 
     # ADC state (only relevant in MCOA mode)
+    local vendors=""
     if [[ "$mode" == "mcoa" ]]; then
         echo ""
         log_info "AddOnDeploymentConfig:"
@@ -426,13 +432,16 @@ do_status() {
         log_info "  platformNamespaceRightSizing:      ${ns_adc:-not set (auto-enables)}"
         log_info "  platformVirtualizationRightSizing:  ${virt_adc:-not set (auto-enables)}"
 
-        # MCA specHash check
+        # MCA specHash check. The ManagedClusters are read once, here, for this
+        # check and the ManifestWork one below (empty when the read failed).
         echo ""
         log_info "ManagedClusterAddon specHash:"
         local mc_specHash_ok=true
-        local mc_list
-        mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
-        for mc_name in $mc_list; do
+        if ! vendors=$(mc_vendor_json); then
+            vendors=""
+            log_error "  Could not read the ManagedClusters: no cluster is checked here or under ManifestWork PrometheusRules"
+        fi
+        for mc_name in $(jq -r '.[].name' <<< "$vendors"); do
             local spec_hash
             spec_hash=$($KUBE_CLI get managedclusteraddon "$MCOA_NAME" -n "$mc_name" \
                 -o jsonpath='{.status.configReferences[0].desiredConfig.specHash}' 2>/dev/null || echo "")
@@ -472,29 +481,33 @@ do_status() {
         # MCOA uses in-memory predicate evaluation (no Placement CRs)
         log_info "  Cluster selection: in-memory predicate evaluation (no Placement CRs)"
 
-        # ManifestWork PrometheusRules per spoke
-        local total_pr=0
-        local spoke_list
-        spoke_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
+        # ManifestWork PrometheusRules per spoke. MCOA renders them for
+        # OpenShift clusters only, so 0 on a non-OpenShift cluster is expected.
+        # vendors comes from the specHash check above.
+        local total_pr=0 unreadable=0
         log_info "  ManifestWork PrometheusRules:"
-        for spoke_name in $spoke_list; do
-            local pr_names=""
-            for mw in $($KUBE_CLI get manifestwork -n "$spoke_name" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
-                local names
-                names=$($KUBE_CLI get "$mw" -n "$spoke_name" -o json 2>/dev/null | \
-                    jq -r '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | select(.metadata.name | test("acm-rs")) | .metadata.name] | .[]' 2>/dev/null || true)
-                if [[ -n "$names" ]]; then
-                    pr_names="${pr_names:+$pr_names$'\n'}$names"
-                fi
-            done
+        for spoke_name in $(jq -r '.[].name' <<< "$vendors"); do
+            local pr_names="" vendor
+            vendor=$(mc_vendor_of "$vendors" "$spoke_name")
+            if ! pr_names=$(mcoa_rs_rule_names "$spoke_name"); then
+                log_error "    $spoke_name: could not read ManifestWorks"
+                ((unreadable++)) || true
+                continue
+            fi
             local pr_count=0
             if [[ -n "$pr_names" ]]; then
                 pr_count=$(echo "$pr_names" | wc -l | tr -d ' ')
                 total_pr=$((total_pr + pr_count))
-                log_success "    $spoke_name: $pr_count PrometheusRule(s)"
+                if [[ "$vendor" == "non-openshift" ]]; then
+                    log_warn "    $spoke_name: $pr_count PrometheusRule(s) (non-OpenShift: MCOA should render none)"
+                else
+                    log_success "    $spoke_name: $pr_count PrometheusRule(s)"
+                fi
                 echo "$pr_names" | while read -r name; do
                     log_info "      - $name"
                 done
+            elif [[ "$vendor" == "non-openshift" ]]; then
+                log_info "    $spoke_name: 0 PrometheusRules (non-OpenShift: MCOA renders none)"
             else
                 if [[ "$ns_state" == "true" || "$virt_state" == "true" ]]; then
                     log_error "    $spoke_name: 0 PrometheusRules"
@@ -503,8 +516,27 @@ do_status() {
                 fi
             fi
         done
-        if [[ "$total_pr" -eq 0 && "$rs_active" == "true" ]]; then
-            log_error "  Total: 0 PrometheusRules across all spokes"
+        if [[ -n "$vendors" && "$total_pr" -eq 0 && "$rs_active" == "true" ]]; then
+            if [[ "$unreadable" -gt 0 ]]; then
+                log_warn "  Total: unknown (could not read the ManifestWorks of $unreadable cluster(s))"
+            elif jq -e 'any(.[]; .openshift)' <<< "$vendors" >/dev/null; then
+                log_error "  Total: 0 PrometheusRules across all spokes"
+            else
+                log_info "  Total: 0 PrometheusRules (no OpenShift ManagedCluster)"
+            fi
+        fi
+
+        # Vendor overrides change what MCOA renders: a leftover one makes an
+        # OpenShift cluster lose its RS PrometheusRules.
+        local override_lines override_line
+        override_lines=$(mc_vendor_override_lines "$vendors")
+        if [[ -n "$override_lines" ]]; then
+            log_warn "  MCOA vendor overrides:"
+            while IFS= read -r override_line; do
+                log_warn "    $override_line"
+                log_info "      lift: $(mc_vendor_lift_hint "${override_line%%:*}")"
+            done <<< "$override_lines"
+            log_info "    $MCOA_VENDOR_OVERRIDE_NOTE"
         fi
     fi
 
@@ -579,9 +611,9 @@ _remaining_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release)
-            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, or 5.0"; exit 1; }
+            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             RS_RELEASE="${2}"
-            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || { log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || { log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             shift 2 ;;
         -h|--help) usage; exit 0 ;;
         "") usage; exit 0 ;;

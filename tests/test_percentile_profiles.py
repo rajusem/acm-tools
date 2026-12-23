@@ -134,12 +134,10 @@ class ProfileTests(unittest.TestCase):
         source = (ROOT / "bin/rs-e2e").read_text()
         # The assignment may start with a double-quoted variable reference
         # ("$MCOA_VENDOR_JQ") before the single-quoted body, or with the body
-        # alone; the regex accepts both. MCOA_VENDOR_JQ is the only fragment
-        # used today, so its assignment is always defined first; a new
-        # fragment would need adding here too.
-        vendor_jq = re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", source, re.M | re.S).group()
+        # alone; the regex accepts both. MCOA_VENDOR_JQ itself comes from
+        # lib/common.sh, which self.bash sources first.
         assignment = re.search(r'^MCOA_RS_TARGETS_JQ=(?:"\$\w+")?\'.*?^\'\n', source, re.M | re.S).group()
-        script = (vendor_jq + assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +
+        script = (assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +
                   'e2e_profile_targets "$1" "$2" "$3"')
         result = self.bash(script, json.dumps(placement), json.dumps(clusters), json.dumps(addons))
         self.assertEqual(result.returncode, 0, result.stderr)

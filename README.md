@@ -424,6 +424,8 @@ bin/rs-mode-switch mco                       # Switch to MCO mode
 
 Handles all workarounds automatically: ADC state sync wait, ConfigMap trigger for MCO mode, addon manager restart after mode switch.
 
+Mode switching applies to ACM 2.17 only. ACM 5.x (auto-detected, or `--release 5.0` / `--release 5.1`) is MCOA-only: `mco` exits with an error and `mcoa` does nothing. In MCOA mode, `status` lists the right-sizing PrometheusRules in each ManagedCluster's MCOA ManifestWorks. MCOA renders them for OpenShift clusters only, so 0 on a non-OpenShift cluster is not an error; `status` also lists any vendor override (see `rs-status`).
+
 **How mode switching works:**
 
 The mode is controlled by a single annotation on the MCO CR (`MultiClusterObservability`):
@@ -455,6 +457,8 @@ bin/rs-status --json                         # JSON output for scripting
 ```
 
 Shows: mode (MCO/MCOA), MCO CR state, ADC state, ConfigMaps, mode-specific resources (Policies or Placements/ManifestWorks), spoke PrometheusRules, operator pods, images, and COO/Perses dashboard status (MCOA mode — checks all 4 RS dashboards: `acm-rs-namespace-overview`, `acm-rightsizing-openshift-virtualization`, `acm-rightsizing-vm-overestimation`, `acm-rightsizing-vm-underestimation`). In MCOA mode it also shows configured and observed CPU/memory percentile profiles for the four right-sizing ConfigMaps. `rs-status --json` includes those reports under `profiles`.
+
+In MCOA mode the ManifestWork and spoke PrometheusRule lists know each ManagedCluster's vendor the way MCOA decides it: a non-empty `mcoa-override-vendor` annotation wins, otherwise the `vendor=OpenShift` label, the `openshiftVersion` label or the `id.openshift.io` claim. MCOA renders right-sizing PrometheusRules for OpenShift clusters only, so 0 on a non-OpenShift cluster is shown as expected, not in red; rules on a non-OpenShift cluster are flagged. Any `mcoa-override-vendor` annotation or `rs-e2e-vendor-trigger` label is listed with the command that lifts it; the label comes from `rs-e2e` phase 9f, which has not lifted its override (yet). `rs-status --json` lists those clusters under `vendor_overrides` (`[]` when none; `null` in MCO mode or when the ManagedClusters could not be read).
 
 ### rs-e2e
 
@@ -604,7 +608,9 @@ bin/rs-collect-must-gather --skip-spoke             # Hub only
 bin/rs-collect-must-gather --log-lines 1000         # More log lines
 ```
 
-Collects MCO/MCOA operator logs, resource states (MCO CR, CMA, ADC, ConfigMaps, Policies, Placements, ManifestWorks), events, spoke PrometheusRules, and agent logs into a timestamped directory. ConfigMaps are saved as both YAML and machine-readable JSON so `analyze` can validate evaluation intervals, percentile profiles, and normalized ManifestWork drift offline. Profile snapshots are `hub/resources/configmap-rs-*-config.json` and `hub/resources/rs-profile-manifestworks.json`, with command warnings kept in sibling `.stderr` files.
+Collects MCO/MCOA operator logs, resource states (MCO CR, CMA, ADC, ConfigMaps, Policies, Placements, ManifestWorks, and the ManagedClusters as `hub/resources/managedclusters.json`), events, spoke PrometheusRules, and agent logs into a timestamped directory. The ManagedCluster snapshot keeps only what `analyze` needs: names, labels, the `mcoa-override-vendor` annotation, the `id.openshift.io` claim, and the type, status, reason and time of each condition. It has no spec (API URL and CA bundle), other claim, other annotation or condition message, as each of them can hold a cluster URL. ConfigMaps are saved as both YAML and machine-readable JSON so `analyze` can validate evaluation intervals, percentile profiles, and normalized ManifestWork drift offline. The values of Secrets inside the collected ManifestWorks are replaced with `REDACTED`, and the `kubectl.kubernetes.io/last-applied-configuration` annotation of those Secrets, which can hold the same values, is dropped. When the ManifestWorks of a cluster cannot all be read, `hub/manifests/<cluster>.not-collected` says what failed, and `analyze` reports the rule count as incomplete, not that cluster as one without rules. `SUMMARY.txt` names the spoke's ManagedCluster, so `analyze` knows its vendor on any machine. Profile snapshots are `hub/resources/configmap-rs-*-config.json` and `hub/resources/rs-profile-manifestworks.json`, with command warnings kept in sibling `.stderr` files.
+
+The `analyze` subcommand examines collected data offline (no cluster connection needed) and checks for: pod health, ADC state consistency, resource mismatches, ManifestWork generation lag, MCOA vendor overrides, log errors/panics, and missing ConfigMaps. It counts right-sizing PrometheusRules in each ManifestWork's `spec.workload.manifests` (on ACM 5.x `spec.manifestConfigs` names every rule the release knows, rendered or not). It names the OpenShift clusters without rules, and the others with rules (they are expected to have none). The command it prints to lift a vendor override has no `--context`: run it against the hub the bundle came from.
 
 Offline profile checks:
 
@@ -623,9 +629,7 @@ bin/cluster-diagnose --quick      # Hub only (skip spoke checks)
 bin/cluster-diagnose --release 5.0  # Override release detection
 ```
 
-Checks 5 areas: Infrastructure (node health, operator pods, image overrides), Observability Pipeline (MCO conditions, Thanos health, stuck ManifestWorks), Addon Health (MCOA, MCA CRD, COO/Perses), Cluster Connectivity (ManagedClusters, metrics-collector, KlusterletAddonConfig), and Right-Sizing (RS resources, Thanos data). Mode-aware — detects MCO vs MCOA mode for RS resource validation.
-
-The `analyze` subcommand examines collected data offline (no cluster connection needed) and checks for: pod health, ADC state consistency, resource mismatches, ManifestWork generation lag, log errors/panics, and missing ConfigMaps.
+Checks 5 areas: Infrastructure (node health, operator pods, image overrides), Observability Pipeline (MCO conditions, Thanos health, stuck ManifestWorks), Addon Health (MCOA, MCA CRD, COO/Perses), Cluster Connectivity (ManagedClusters, metrics-collector, KlusterletAddonConfig), and Right-Sizing (RS resources, Thanos data). Mode-aware — detects MCO vs MCOA mode for RS resource validation; in MCOA mode it names the OpenShift clusters without right-sizing PrometheusRules in their ManifestWorks, the other clusters with them (MCOA renders them for OpenShift clusters only) and any vendor override (see `rs-status`).
 
 ## Utilities
 

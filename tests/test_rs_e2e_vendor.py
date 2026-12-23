@@ -29,7 +29,7 @@ FUNCTIONS = [
     "mcoa_adc_flag", "summary_count", "assert_count_dropped", "assert_summary_dropped",
     "count_mw_prometheusrules", "mw_prometheusrules_settled",
     "verify_all_rs_resources_exist", "verify_all_rs_resources_deleted",
-    "vendor_override_leftover", "vendor_override_patch", "set_vendor_override",
+    "vendor_override_leftover", "set_vendor_override",
     "lift_vendor_override", "lift_leftover_vendor_overrides", "restore_vendor_override",
     "uiplugin_crd_read", "uiplugin_read", "uiplugin_acm_settled",
     "uiplugin_acm_fail", "verify_uiplugin_acm_config", "verify_perses_dashboards",
@@ -205,9 +205,11 @@ def extract(name):
 
 
 def constants():
-    """The top-level assignments the helpers read."""
-    out = [re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", SOURCE, re.M | re.S).group()]
-    for name in ("MCOA_VENDOR_OVERRIDE_ANNOTATION", "VENDOR_TRIGGER_LABEL", "MCOA_RULES_LAST",
+    """The top-level assignments the helpers read. The vendor constants
+    (MCOA_VENDOR_JQ and the override keys) come from lib/common.sh, which
+    Harness.bash sources first."""
+    out = []
+    for name in ("MCOA_RULES_LAST",
                  "MCOA_RULES_SINCE", "VENDOR_LIFTED", "MCA_AVAILABLE_SINCE", "UIPLUGIN_CRD_NAME", "UIPLUGIN_JSON", "E2E_VENDOR_OVERRIDE_CLUSTER",
                  "VENDOR_PICK_NAME", "VENDOR_PICK_IS_HUB", "VENDOR_PICK_REASON",
                  "E2E_STOP_REASON", "VENDOR_NOT_COVERED", "SELECTED_PHASES", "PHASE_FAIL_REASON",

@@ -799,32 +799,8 @@ manifestwork_contains() {
 # Cached result of rs_eval_interval_probe: unknown (not probed yet), yes or no.
 RS_EVAL_INTERVAL_SUPPORT="unknown"
 
-# The vendor override annotation key. MCOA hardcodes it
-# (VendorOverrideAnnotationKey), so it is a constant rather than a config.sh
-# setting: any other key would be ignored by MCOA. MCOA_VENDOR_JQ below spells
-# the same key literally; keep the two in step.
-MCOA_VENDOR_OVERRIDE_ANNOTATION="mcoa-override-vendor"
-
-# Throwaway label phase 9f sets (to a new value each run) beside the override
-# annotation, because the ACM 5.0 MCOA re-renders on label changes only. A
-# constant, not a config.sh setting: a later run finds the overrides a killed
-# run left behind by this label, so it must be the same in every run.
-VENDOR_TRIGGER_LABEL="rs-e2e-vendor-trigger"
-
-# IsOpenShiftVendor (MCOA internal/addon/common/managedcluster.go): a non-empty
-# mcoa-override-vendor annotation decides; otherwise the vendor label, the
-# openshiftVersion label or the id.openshift.io claim. Shared by the
-# target-scoped checks of phases 10b-10d, by mc_openshift_names and by phase 9f,
-# so the override that phase 9f applies is understood everywhere.
-# Input: an object with .labels, .annotations and .claims.
-MCOA_VENDOR_JQ='
-def is_openshift:
-    (.annotations["mcoa-override-vendor"] // "") as $override |
-    if $override != "" then $override == "OpenShift"
-    else .labels.vendor == "OpenShift" or (.labels | has("openshiftVersion")) or
-        any(.claims[]; .name == "id.openshift.io")
-    end;
-'
+# MCOA_VENDOR_OVERRIDE_ANNOTATION, VENDOR_TRIGGER_LABEL and MCOA_VENDOR_JQ live in
+# lib/common.sh: the status tools use them too.
 
 # Names of the ManagedClusters that MCOA treats as OpenShift, one per line.
 # MCOA renders right-sizing PrometheusRules only for these, so the rule
@@ -2303,17 +2279,6 @@ vendor_override_leftover() {
         '[(if ((.metadata.annotations // {}) | has($a)) then "annotation" else empty end),
           (if ((.metadata.labels // {}) | has($l)) then "label" else empty end)] |
          join(" ")' <<< "$json" 2>/dev/null || return 1
-}
-
-# Merge patch for the phase 9f vendor override: with a vendor and a trigger
-# value it sets the annotation and the trigger label; with no args it removes
-# both. Both keys always change in the same write (see set_vendor_override).
-# Args: [vendor, trigger value]. Stdout: the patch JSON.
-vendor_override_patch() {
-    jq -cn --arg a "$MCOA_VENDOR_OVERRIDE_ANNOTATION" --arg l "$VENDOR_TRIGGER_LABEL" \
-        --arg v "${1:-}" --arg t "${2:-}" --argjson set "$#" '
-        {metadata: {annotations: {($a): (if $set > 0 then $v else null end)},
-                    labels: {($l): (if $set > 0 then $t else null end)}}}'
 }
 
 # Put the phase 9f vendor override on one ManagedCluster: the annotation and a

@@ -32,6 +32,7 @@ NOTE = f"The {TRIGGER} label comes from rs-e2e phase 9f"
 # Seen on a real hub: a few reads in a hundred stall like this, and the next one works.
 TIMEOUT = {"error": "net/http: request canceled (Client.Timeout or context cancellation while reading body)"}
 DEADLINE = {"error": "Unable to connect to the server: context deadline exceeded"}   # oc's other text for it
+REFUSED = {"error": "The connection to the server hub:6443 was refused - did you specify the right host or port?"}
 
 
 def fleet():
@@ -158,10 +159,11 @@ class LibTests(Base):
         good = self.bash('noisy() { echo good; echo "connection refused" >&2; }; kube_retry noisy')
         self.assertEqual((good.stdout, good.stderr), ("good\n", "connection refused\n"))   # not tried again
 
-    def test_a_passed_deadline_is_transient(self):
-        self.write(state(raw={"get managedcluster -o json": [DEADLINE], "apply -f -": [DEADLINE, "configured"]}))
-        self.assertIn("ocp-spoke", self.out("kube_retry oc get managedcluster -o json"))
-        self.assertIn("configured", self.out("kube_apply_json '{}' || exit 1"))
+    def test_a_passed_deadline_and_a_refused_connection_are_transient(self):
+        for error in (DEADLINE, REFUSED):
+            with self.subTest(error=error):
+                self.write(state(raw={"get managedcluster -o json": [error]}))
+                self.assertIn("ocp-spoke", self.out("kube_retry oc get managedcluster -o json"))
 
     def test_vendor_helpers_retry_a_transient_error(self):
         self.write(state(raw={"get managedcluster -o json": [TIMEOUT], "get manifestwork -n ocp-spoke": [TIMEOUT]}))
@@ -211,11 +213,40 @@ class LibTests(Base):
         data = json.loads(self.run_tool("bin/rs-status", "--json", "--release", "5.1").stdout)
         self.assertEqual([o["name"] for o in data["vendor_overrides"]], ["half"])
 
-    def test_uninstall_on_51_checks_the_mcoa_cleanup(self):
+    def setup_observability(self, script, *functions, raw=None):
+        """Run a script after the named functions of bin/setup-observability. Returns its output and its writes."""
+        self.write(state(raw=raw))
         source = (ROOT / "bin/setup-observability").read_text()
-        func = re.search(r"^do_uninstall\(\) \{\n.*?^\}", source, re.M | re.S).group()
-        out = self.out(func + '\nconfirm() { :; }\nverify_rs_cleanup() { echo "CLEANUP $1"; }\nRS_RELEASE=5.1\ndo_uninstall\n')
-        self.assertIn("CLEANUP mcoa", out)
+        code = [re.search(r"^" + name + r"\(\) \{\n.*?^\}\n", source, re.M | re.S).group() for name in functions]
+        out = self.out("".join(code) + "MANIFESTS_DIR=/m\nRS_RELEASE=5.1\n" + script)
+        return ANSI.sub("", out), [c for c in json.loads(self.state_path.read_text())["calls"] if re.match("(apply|delete) ", c)]
+
+    def test_uninstall_on_51_checks_the_mcoa_cleanup(self):
+        """Also when the MCO CR could not be read: only a read that worked can say that there is none."""
+        delete = ["delete mco observability --wait=true --timeout=120s"]
+        for answer, text, writes in (("multiclusterobservability/observability", "CLEANUP mcoa", delete),
+                                     ({"error": "Error from server: synthetic failure"}, "CLEANUP mcoa", delete),
+                                     ("", "MCO CR not found, nothing to delete", [])):
+            with self.subTest(answer=answer):
+                out, done = self.setup_observability('confirm() { :; }\nverify_rs_cleanup() { echo "CLEANUP $1"; }\ndo_uninstall\n',
+                                                     "do_uninstall", raw={"get mco": answer})
+                self.assertIn(text, out)
+                self.assertEqual(done, writes)
+
+    def test_install_does_not_replace_a_storage_secret_it_could_not_read(self):
+        """It holds the credentials of the user's object storage, and the template points at an empty one."""
+        script = """create_manifests_if_missing() { :; }
+            detect_stuck_manifestworks() { :; }
+            do_install
+            """
+        storage = [f"apply -f /m/{name}.yaml" for name in
+                   ("seaweedfs-deployment", "seaweedfs-service", "thanos-object-storage-secret")]
+        for answer, writes in (("", storage), ([TIMEOUT], storage), ("secret/thanos-object-storage", []),
+                               ([TIMEOUT] * 9, []), ({"error": "Error from server: synthetic failure"}, [])):
+            with self.subTest(answer=answer):
+                _, done = self.setup_observability(script, "existing_storage_endpoint", "do_install",
+                                                   raw={"get secret thanos-object-storage": answer, "get mco": "True"})
+                self.assertEqual(done, ["apply -f /m/namespace.yaml", *writes, "apply -f /m/mco-cr.yaml"])
 
     def test_only_rs_e2e_keeps_the_50_only_gate(self):
         """The tools treat every 5.x as MCOA-only; rs-e2e keeps 5.0-only phase defaults and phase 0a."""
@@ -334,8 +365,100 @@ class RsStatusTests(Base):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("2.16, 2.17, 5.0, or 5.1", result.stdout + result.stderr)
 
+    def test_unreadable_adc_is_not_unset(self):
+        """A failed read of the AddOnDeploymentConfig must not pass as "not set (auto-enables)"."""
+        for tool in (("bin/rs-status", "--release", "5.1"), ("bin/rs-mode-switch", "--release", "5.1", "status")):
+            for raw, expected in (({}, ["not set (auto-enables)"] * 2 + ["not set"] * 2),
+                                  ({"get addondeploymentconfig": [TIMEOUT] * 9}, ["unknown (could not be read)"] * 4)):
+                with self.subTest(tool=tool[0], raw=raw):
+                    self.write(state(raw=raw))
+                    out = ANSI.sub("", self.run_tool(*tool).stdout)
+                    self.assertEqual(re.findall(r"platform(?:Namespace|Virtualization|Workload|Pod)RightSizing: +(.+)", out), expected)
+        self.write(state(raw={"get mco": {"error": "Error from server: synthetic failure"}}))
+        data = json.loads(self.run_tool("bin/rs-status", "--json", "--release", "5.1").stdout)
+        self.assertEqual(set(data["mco_cr"].values()), {None})   # not "off"
+        unset = dict.fromkeys(("namespace", "virtualization", "workload", "pod"))
+        for raw, expected in (({}, unset), ({"get addondeploymentconfig": [TIMEOUT] * 9}, None)):
+            with self.subTest(tool="bin/rs-status --json", raw=raw):
+                self.write(state(raw=raw))
+                data = json.loads(self.run_tool("bin/rs-status", "--json", "--release", "5.1").stdout)
+                self.assertEqual(data["adc"], expected)
+
 
 class RsModeSwitchTests(Base):
+
+    OLD_CRD = {"explain mco.spec": {"error": 'error: field "workloadRightSizingRecommendation" does not exist'}}
+
+    def switch(self, *args, raw=None):
+        """Run rs-mode-switch. Returns its exit code, its output and the flags it patched into the MCO CR."""
+        self.write(state(raw=raw))
+        result = self.run_tool("bin/rs-mode-switch", *args)
+        patches = [c for c in json.loads(self.state_path.read_text())["calls"] if " patch " in f" {c}"]
+        flags = {}
+        for patch in patches:
+            self.assertRegex(patch, r"^(--\S+ )*patch mco observability --type=merge -p \{")
+            analytics = json.loads(patch[patch.index("{"):])["spec"]["capabilities"]["platform"]["analytics"]
+            flags.update({key.replace("RightSizingRecommendation", ""): value for key, value in analytics.items()})
+        return result.returncode, ANSI.sub("", result.stdout + result.stderr), flags
+
+    def test_enable_and_disable_change_the_chosen_feature_only(self):
+        every = ("namespace", "virtualization", "workload", "pod")
+        for verb, on in (("enable", True), ("disable", False)):
+            for options, keys in (((), every), (("--ns-only",), every[:1]), (("--virt-only",), every[1:2]),
+                                  (("--workload-only",), every[2:3]), (("--pod-only",), every[3:])):
+                with self.subTest(verb=verb, options=options):
+                    code, out, flags = self.switch(verb, *options)
+                    self.assertEqual((code, flags), (0, {key: {"enabled": on} for key in keys}), out)
+                    self.assertIn(f"Right-sizing {verb}d in MCO CR", out)
+
+    def test_enable_and_disable_follow_the_crd(self):
+        """An MCO CRD without the workload and pod fields drops them silently; an unreadable one is neither old nor new."""
+        unreadable = {"explain mco.spec": {"error": "Error from server: synthetic failure"}}
+        for verb, on in (("enable", True), ("disable", False)):
+            code, out, flags = self.switch(verb, raw=self.OLD_CRD)
+            self.assertEqual((code, flags), (0, {key: {"enabled": on} for key in ("namespace", "virtualization")}), out)
+            for args, raw, text in (((verb, "--workload-only"), self.OLD_CRD, "This MCO CRD does not have workload right-sizing"),
+                                    ((verb, "--pod-only"), self.OLD_CRD, "This MCO CRD does not have pod right-sizing"),
+                                    ((verb,), unreadable, "Could not tell whether this MCO CRD has workload and pod right-sizing"),
+                                    ((verb, "--ns-only"), unreadable, "Could not tell whether this MCO CRD has workload"),
+                                    ((verb, "--workload"), None, "Unknown option: --workload")):
+                with self.subTest(args=args):
+                    code, out, flags = self.switch(*args, raw=raw)
+                    self.assertEqual((code, flags), (1, {}), out)
+                    self.assertIn(text, out)
+                    self.assertNotIn(f"{verb}d in MCO CR", out)
+
+    def test_a_refused_patch_is_not_a_success(self):
+        for verb in ("enable", "disable"):
+            code, out, _ = self.switch(verb, raw={"patch mco": {"error": "Error from server (Forbidden): synthetic failure"}})
+            self.assertNotEqual(code, 0, out)
+            self.assertNotIn(f"{verb}d in MCO CR", out)
+
+    def test_a_refused_mode_switch_is_not_a_success(self):
+        """The MCO CR keeps the annotation it had, so the mode is the old one."""
+        for mode, annotation in (("mcoa", ""), ("mco", "true")):
+            for refused in (True, False):
+                with self.subTest(mode=mode, refused=refused):
+                    raw = {"annotate mco": {"error": "Error from server (Forbidden): synthetic failure"}} if refused else None
+                    self.write(state(release="2.17.0", annotation=annotation, raw=raw))
+                    result = self.run_tool("bin/rs-mode-switch", "--release", "2.17", mode, "--no-wait")
+                    out = result.stdout + result.stderr
+                    self.assertEqual(result.returncode != 0, refused, out)
+                    self.assertEqual("Forbidden" in out, refused, out)
+                    self.assertEqual(f"Switched to {mode.upper()} mode" in out, not refused, out)
+
+    def test_an_unreadable_mode_is_an_error(self):
+        """Nothing is known about the mode then, so it is not "Already in MCO mode"."""
+        raw = {"get mco observability -o jsonpath={.metadata.annotations":
+               {"error": "Error from server (Forbidden): synthetic failure"}}
+        for args in (("mco", "--no-wait"), ("mcoa", "--no-wait"), ("status",)):
+            with self.subTest(args=args):
+                self.write(state(release="2.17.0", annotation="true", raw=raw))
+                result = self.run_tool("bin/rs-mode-switch", "--release", "2.17", *args)
+                out = ANSI.sub("", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 1, out)
+                self.assertIn("Could not read the right-sizing mode", out)
+                self.assertNotRegex(out, "Already in|Switch|Mode: ")
 
     def test_51_has_no_mco_mode(self):
         result = self.run_tool("bin/rs-mode-switch", "--release", "5.1", "mco")
@@ -525,6 +648,29 @@ class ClusterDiagnoseTests(Base):
         self.write(state(enabled=False, raw={"get mco observability": [TIMEOUT]}))   # a stalled read is tried again
         self.assertIn("PASS RS: all features disabled", self.check())
 
+    def test_the_dashboard_check_follows_the_mode(self):
+        """ACM 5.x is always MCOA and has no annotation. The operator can be in one of two namespaces."""
+        csv = "cluster-observability-operator.v1.0.0   Cluster Observability Operator   1.0.0   Succeeded"
+        first = {"get csv -n openshift-cluster-observability-operator": csv}
+        second = {"get csv -n openshift-operators": "other.v1   Other   1.0.0   Succeeded\n" + csv}
+        boards = {"get persesdashboard": "ns   one\nns   two"}
+        no_boards = {"get persesdashboard": {"error": "No resources found"}}
+        unreadable = {"get mco observability": {"error": "Error from server: synthetic failure"}}
+        for release, options, expected in (
+                ("5.1", {"raw": {**first, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
+                ("5.0", {"raw": {**second, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
+                ("2.17", {"annotation": "v1", "raw": {**second, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
+                ("2.17", {"raw": boards}, "SKIP COO/Perses: MCO mode (not applicable)\n"),
+                ("5.1", {"raw": {**first, **no_boards}}, "ISSUE WARN COO installed but no Perses dashboards found FIX"),
+                ("5.1", {"raw": boards}, "ISSUE WARN COO not installed (required for Perses dashboards in MCOA mode) FIX"),
+                ("5.1", {"enabled": False}, "SKIP COO/Perses: right-sizing is off (not applicable)\n"),
+                ("5.1", {"raw": unreadable}, "SKIP COO/Perses: could not read the MCO CR\n")):
+            with self.subTest(release=release, options=options):
+                self.write(state(**options))
+                out = self.check(release=release, name="check_coo_perses")
+                self.assertTrue(out.startswith(expected), out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+
     def test_thanos_query_reaches_the_last_rule_run(self):
         """The daily rules run every 15m: a plain instant query finds nothing between two runs."""
         curl = self.path / "curl"
@@ -616,14 +762,17 @@ class MustGatherTests(Base):
     """rs-collect-must-gather: the ManagedCluster snapshot and the offline analysis."""
 
     @staticmethod
-    def mco_yaml(annotation=""):
-        """The MCO CR of a bundle, with both RS features on."""
+    def mco_yaml(annotation="", workload_pod=False):
+        """The MCO CR of a bundle, with the namespace and VM features on, or all four."""
         lines = ["kind: MultiClusterObservability", "metadata:", "  name: observability"]
         if annotation:
             lines += ["  annotations:", f"    observability.open-cluster-management.io/right-sizing-capable: {annotation}"]
         lines += ["spec:", "  capabilities:", "    platform:", "      analytics:",
                   "        namespaceRightSizingRecommendation:", "          enabled: true",
                   "        virtualizationRightSizingRecommendation:", "          enabled: true"]
+        if workload_pod:
+            lines += ["        workloadRightSizingRecommendation:", "          enabled: true",
+                      "        podRightSizingRecommendation:", "          enabled: true"]
         return "\n".join(lines) + "\n"
 
     def bundle(self, mcs, mws, annotation="", managedclusters=True):
@@ -805,6 +954,20 @@ class MustGatherTests(Base):
         for name, wanted in (("ocp-spoke", r"\[OK\].*exists$"), ("overridden", r"\[WARN\].*MCOA should render none")):
             rows = spoke_lines(name)
             self.assertEqual(len(rows), 2, name)
+            for row in rows:
+                self.assertRegex(row, wanted)
+        # The workload and pod features follow the same rule.
+        (root / "hub/resources/mco-cr.yaml").write_text(self.mco_yaml(workload_pod=True))
+        for name, wanted in (("ocp-spoke", r"\[ERROR\].*missing"),
+                             ("overridden", r"\[INFO\].*none \(non-OpenShift: MCOA renders none\)")):
+            rows = spoke_lines(name)
+            self.assertEqual(len(rows), 4, name)
+            for row in rows[2:]:
+                self.assertRegex(row, wanted)
+        (root / "spoke/prometheusrules-list.txt").write_text("".join(f"{rule} 1d\n" for rule in RS_RULES))
+        for name, wanted in (("ocp-spoke", r"\[OK\].*exists$"), ("overridden", r"\[WARN\].*MCOA should render none")):
+            rows = spoke_lines(name)
+            self.assertEqual(len(rows), 4, name)
             for row in rows:
                 self.assertRegex(row, wanted)
 

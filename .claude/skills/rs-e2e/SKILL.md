@@ -4,7 +4,7 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 
 ## Arguments (optional)
 
-- `--release 2.16|2.17|5.0` — ACM release (required when testing 5.0 custom images on a 2.17 cluster; auto-detected from MCH otherwise)
+- `--release 2.16|2.17|5.0|5.1` — ACM release (required when testing 5.0 custom images on a 2.17 cluster; auto-detected from MCH otherwise)
 - `--skip-uninstall` — Skip destructive phases (13-16); runs core validation only
 - `--mode-switch` — Also test MCO-to-MCOA mode switching (adds phases 5-12, 15-16)
 - `--build mco|mcoa|both` — Build, push, and apply custom image(s) before running tests
@@ -13,7 +13,7 @@ Run end-to-end validation of right-sizing resource lifecycle on the current clus
 - `--percentile-profiles` — Run opt-in profile phase 10p only (unless `--phases` is also set). Cannot be combined with `--data-plane`
 - `--data-plane` — Include data-plane validation phases 17-22, including workload (20w) and pod (20p) metrics when the CRD has those fields
 - `--skip-vm` — Skip VM workload phases (18, 21, 21a, 21b)
-- `--no-metrics-wait` — Skip the 20-minute metrics collection wait (phase 19)
+- `--no-metrics-wait` — Skip the 30-minute metrics collection wait (phase 19)
 - `--skip-perses-check` — Skip COO/Perses dashboard verification (also skips the 21b Perses stat-panel check; the monitoring UIPlugin ACM block, ACM-48605, is still checked)
 - `--yes` / `-y` — Auto-confirm destructive phases (13, 14, 15)
 - `mco` or `mcoa` — Force testing a specific mode (default: auto-detect)
@@ -56,7 +56,7 @@ The script prints phase-by-phase results with PASS/FAIL status and a summary tab
 
 ### Retry policy
 
-If phases fail, diagnose using the troubleshooting tables below and attempt a fix. Then re-run only the failed phases with `--phases`.
+If phases fail, diagnose using the troubleshooting tables below and attempt a fix. Then re-run only the failed phases with `--phases`, together with the phases they build on: 1 for phases 3, 4, 4a, 11, 12, 16 and 17 when right-sizing was off before the run (the flags go back when a run ends), and 17 (18 for VMs) and 19 for phases 20-21b.
 
 - **Maximum 2 retry attempts** per failed phase (3 total runs including the original)
 - After 2 retries, **stop** and report: which phases failed, the `PHASE_FAIL_REASON`, what was tried, and the likely root cause
@@ -108,10 +108,10 @@ If phases fail, diagnose using the troubleshooting tables below and attempt a fi
 | 16 | Mode switch after reinstall + Perses | `--mode-switch` | **2.17 only** |
 | 17 | Deploy namespace workloads to spoke | `--data-plane` | 2.16, 2.17, 5.0 |
 | 18 | Deploy VM workloads to spoke | `--data-plane` | 2.16, 2.17, 5.0 |
-| 19 | Metrics collection wait (~20 min) | `--data-plane` | 2.16, 2.17, 5.0 |
+| 19 | Metrics collection wait (~30 min) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 20 | Namespace metrics validation (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
-| 20w | Workload metrics validation (Thanos) | `--data-plane`, workload CRD field | **5.1+** |
-| 20p | Pod metrics validation (Thanos) | `--data-plane`, pod CRD field | **5.1+** |
+| 20w | Workload metrics validation (Thanos) | `--data-plane`, workload CRD field, yq v4 for a YAML blob | **5.1+** |
+| 20p | Pod metrics validation (Thanos) | `--data-plane`, pod CRD field, yq v4 for a YAML blob | **5.1+** |
 | 21 | VM metrics validation (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 21a | VM dashboard stat/table consistency (Thanos) | `--data-plane` | 2.16, 2.17, 5.0 |
 | 21b | Stopped VM exclusion + Perses stat check (ACM-41141, MCOA #620/#621/#623; Perses part MCOA mode only) | `--data-plane` | 2.16, 2.17, 5.0 |
@@ -187,7 +187,7 @@ Timeouts (set in `bin/rs-e2e` or `config.sh`):
 - `TIMEOUT_MCO_READY` — Seconds to wait for MCO readiness in pre-flight (default: 300, in `config.sh`)
 - `TIMEOUT_ROLLOUT` — Seconds to wait for deployment rollouts (default: 120, in `config.sh`)
 - `TIMEOUT_RS_CLEANUP` — Seconds to wait for RS resource cleanup verification (default: 60, in `config.sh`)
-- `TIMEOUT_METRICS_WAIT` — Seconds to wait for Thanos metrics ingestion in phase 19 (default: 1200, in `config.sh`)
+- `TIMEOUT_METRICS_WAIT` — Seconds to wait for Thanos metrics ingestion in phase 19 (default: 1800, in `config.sh`)
 - `TIMEOUT_VM_BOOT` — Seconds to wait for VM workload boot in data-plane phases (default: 600, in `config.sh`)
 
 Phase 9f and the UIPlugin check (set in `config.sh`):
@@ -220,6 +220,7 @@ When a phase fails, use the `PHASE_FAIL_REASON` in the output to guide diagnosis
 | `ACM not installed` | No MCH on the cluster | `bin/install-custom-acm` |
 | `MCO not Ready after Xs` | MCO stuck installing — check conditions | `oc get mco observability -o jsonpath='{.status.conditions}'` |
 | `MCO not Ready after Xs` | MCO operator not running (0 replicas) | `oc get deploy multicluster-observability-operator -n open-cluster-management` — scale back to 1 if needed |
+| `MCO not installed or not ready` | The `[ERROR]` lines above it say which: the hub did not answer for a minute, the MCO CR is not Ready or could not be read, or its installation failed | `oc --context=hub get --raw /version`; when that answers, see the `MCO not Ready after Xs` rows above |
 | `local-cluster not available` | Registration agent stale after hub change | `bin/add-managed-cluster add hub --force-import` |
 | `No managed clusters found` | ManagedCluster resources missing | `oc get managedcluster` |
 | `MCO image override not applied` | MCH in Pending state blocks reconciliation | Check `bin/image-override apply`, patch deployment directly |
@@ -237,18 +238,18 @@ When a phase fails, use the `PHASE_FAIL_REASON` in the output to guide diagnosis
 
 | Fail reason | Root cause | Diagnosis |
 |-------------|-----------|-----------|
-| `Failed to switch to MCO/MCOA mode` | Annotation patch failed or MCO not reconciling | Check MCO CR annotation and operator logs |
-| `ADC not synced to disabled after MCOA->MCO switch` | Analytics controller hasn't reconciled | Check MCO operator pod logs for `rs - syncing` |
+| `Failed to switch to MCO/MCOA mode` | The annotation on the MCO CR could not be read or changed | Read the API error above it. A switch that does not settle in time fails later, in the checks of the phase: then check the operator logs |
+| `N assertion(s) failed after the MCOA->MCO switch` (phase 11), `N assertion(s) failed during the switch to MCOA mode and back` (phase 16) | The `[ERROR]` lines above it name the failed checks. When the ADC is not `disabled`: the Analytics controller hasn't reconciled | Check MCO operator pod logs for `rs - syncing` |
 | `Empty specHash values` | Addon framework hasn't computed specHash for MCA | Restart MCOA: `oc rollout restart deploy/multicluster-observability-addon-manager -n open-cluster-management-observability` |
 
 ### Policy/ManifestWork issues
 
 | Fail reason | Root cause | Diagnosis |
 |-------------|-----------|-----------|
-| `Policy already exists` | Stale Policy from previous test run | Delete Policy manually in `open-cluster-management-global-set` |
-| `ConfigMap change not propagated to Policy` | MCO didn't regenerate Policy after ConfigMap update | Read ConfigMap data directly (`oc get cm rs-namespace-config -n open-cluster-management-observability -o yaml`) — if data is corrupted/invalid, fix the ConfigMap first. Otherwise check MCO operator logs, restart if needed |
-| `ConfigMap change not propagated to ManifestWork` | MCOA didn't regenerate ManifestWork | Check MCOA logs and MCA specHash |
-| `MCOA leaked RS resources in MCO mode` | Phase 4a — MCOA created RS resources when `rightSizingDelegated=false` | Code bug — delegation guard not working |
+| `Policy already exists, or could not be read` | Stale Policy from previous test run, or a failed API read | When the Policy is there, delete it manually in `open-cluster-management-global-set` |
+| `N assertion(s) failed for the ConfigMap change in MCO mode` | Phase 4 — the `[ERROR]` lines above it name the failed checks. A Policy without `(120/100)`: MCO didn't regenerate it after the ConfigMap update | Read ConfigMap data directly (`oc get cm rs-namespace-config -n open-cluster-management-observability -o yaml`) — if data is corrupted/invalid, fix the ConfigMap first. Otherwise check MCO operator logs, restart if needed |
+| `N assertion(s) failed for the ConfigMap change in MCOA mode` | Phase 10a — the `[ERROR]` lines above it name the failed checks. A rule without the new percentage: MCOA didn't regenerate the ManifestWork | Check MCOA logs and MCA specHash |
+| `N assertion(s) failed in MCO mode with incident detection on` | Phase 4a — the `[ERROR]` lines above it name the failed checks. RS PrometheusRules or dashboards that exist: MCOA created them although `rightSizingDelegated=false` | Then it is a code bug — delegation guard not working |
 
 ### General diagnosis commands
 
@@ -279,4 +280,4 @@ oc get manifestwork -n local-cluster --no-headers
 - `--build` requires `podman`/`docker` and registry access. Always builds with `--platform linux/amd64` and `--no-cache`.
 - Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed.
 - If any phase fails, the script continues with remaining phases and reports all results in the summary.
-- The script saves and restores kubeconfig context on exit.
+- On exit, also after Ctrl-C, the script restores the kubeconfig context and the right-sizing settings it changed (flags, `namespaceBinding`, `incidentDetection`, `prometheusRuleConfig`, `placementConfiguration`). What it cannot put back it prints, and it then exits non-zero; a run that ends without an MCO CR (phases 13 and 14 delete it) prints the flags and the ConfigMaps it had, but keeps the exit status of the tests.

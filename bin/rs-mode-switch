@@ -44,19 +44,6 @@ usage() {
     echo "With no flag, disable turns those four off. GPU right-sizing is left unchanged."
 }
 
-get_current_mode() {
-    if release_is_5x;  then echo "mcoa"; return; fi
-    if release_is_216; then echo "mco";  return; fi
-    local annotation
-    annotation=$(get_resource_field mco "$MCO_NAME" "" \
-        "{.metadata.annotations.${RS_ANNOTATION//./\\.}}" || echo "")
-    if [[ -n "$annotation" ]]; then
-        echo "mcoa"
-    else
-        echo "mco"
-    fi
-}
-
 get_rs_state() {
     local ns_enabled virt_enabled wl_enabled pod_enabled
     ns_enabled=$(get_resource_field mco "$MCO_NAME" "" \
@@ -70,6 +57,9 @@ get_rs_state() {
     echo "${ns_enabled:-unset}|${virt_enabled:-unset}|${wl_enabled:-unset}|${pod_enabled:-unset}"
 }
 
+# Log one right-sizing flag of the MCO CR: true as a success, false as an info
+# line, anything else (unset, or a failed read) as a warning.
+# Args: label, flag value.
 _log_rs_flag() {
     local label="$1" state="$2"
     if [[ "$state" == "true" ]]; then
@@ -81,6 +71,11 @@ _log_rs_flag() {
     fi
 }
 
+# Switch right-sizing from MCO to MCOA mode (2.17), wait for the result and print
+# the status. On 5.x there is nothing to switch; on 2.16, and when the mode cannot
+# be read, it exits 1.
+# Args: --no-wait (optional) skips the waits.
+# Cluster changes: adds the right-sizing-capable annotation to the MCO CR.
 do_switch_mcoa() {
     if release_is_5x;  then log_info "ACM ${RS_MCH_VERSION:-$RS_RELEASE}: Always MCOA — no switch needed"; return 0; fi
     if release_is_216; then log_error "ACM 2.16 does not support MCOA mode"; exit 1; fi
@@ -89,7 +84,7 @@ do_switch_mcoa() {
     [[ "${1:-}" == "--no-wait" ]] && no_wait=true
 
     local current_mode
-    current_mode=$(get_current_mode)
+    current_mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; exit 1; }
     if [[ "$current_mode" == "mcoa" ]]; then
         log_info "Already in MCOA mode — no change needed"
         do_status
@@ -269,6 +264,14 @@ do_switch_mcoa() {
     do_status
 }
 
+# Switch right-sizing from MCOA to MCO mode (2.17), wait for the result and print
+# the status. On 2.16 there is nothing to switch; on 5.x it exits 1.
+# Args: --no-wait (optional) skips the waits.
+# Cluster changes: removes the right-sizing-capable annotation from the MCO CR;
+#   adds the key mcoTrigger to the RS ConfigMaps when no Policy appears.
+# Returns: 0, also when no Policy appears in time (logged as a warning). When the
+#   mode cannot be read, or the annotation cannot be removed, the script ends with
+#   the error of oc.
 do_switch_mco() {
     if release_is_5x;  then log_error "ACM ${RS_MCH_VERSION:-$RS_RELEASE} does not support MCO (Policy-based) mode"; exit 1; fi
     if release_is_216; then log_info "ACM 2.16: Already MCO — no switch needed"; do_status; return 0; fi
@@ -277,7 +280,7 @@ do_switch_mco() {
     [[ "${1:-}" == "--no-wait" ]] && no_wait=true
 
     local current_mode
-    current_mode=$(get_current_mode)
+    current_mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; exit 1; }
     if [[ "$current_mode" == "mco" ]]; then
         log_info "Already in MCO mode — no change needed"
         do_status
@@ -289,7 +292,7 @@ do_switch_mco() {
     # Remove the annotation from MCO CR
     log_substep "Removing MCO CR annotation"
     $KUBE_CLI annotate mco "$MCO_NAME" \
-        "$RS_ANNOTATION-" --overwrite 2>/dev/null || true
+        "$RS_ANNOTATION-" --overwrite
 
     if [[ "$no_wait" == "false" ]]; then
         # MCOA uses in-memory predicates — no Placement CRs to clean up
@@ -334,7 +337,10 @@ do_switch_mco() {
     do_status
 }
 
-# apply_only_flag changes only the named feature.
+# Turn one right-sizing feature on or off and leave the others alone.
+# Args: "ns", "virt", "workload" or "pod"; "true" or "false".
+# Cluster changes: patches the MCO CR.
+# Exits 1 when the CRD cannot be read, or lacks the workload or pod field asked for.
 apply_only_flag() {
     local only="$1" on="$2" support_rc=0
     workload_pod_rs_supported || support_rc=$?
@@ -355,6 +361,7 @@ apply_only_flag() {
     esac
 }
 
+# Turn right-sizing on; the twin of do_disable, with the same arguments and exits.
 do_enable() {
     local only=""
 
@@ -389,6 +396,10 @@ do_enable() {
     log_success "Right-sizing enabled in MCO CR"
 }
 
+# Turn right-sizing off: every feature the CRD has, except GPU, or only the named one.
+# Args: --ns-only, --virt-only, --workload-only or --pod-only; --no-wait is ignored.
+# Cluster changes: patches the MCO CR.
+# Exits 1 on an unknown option or when the CRD cannot be read.
 do_disable() {
     local only=""
 
@@ -411,12 +422,7 @@ do_disable() {
     fi
     if [[ -n "$only" ]]; then
         log_step "Disabling ${only} right-sizing"
-        case "$only" in
-            ns)       patch_mco_analytics_flags namespace=false ;;
-            virt)     patch_mco_analytics_flags virtualization=false ;;
-            workload) patch_mco_analytics_flags workload=false ;;
-            pod)      patch_mco_analytics_flags pod=false ;;
-        esac
+        apply_only_flag "$only" false
     elif [[ $support_rc -eq 0 ]]; then
         log_step "Disabling right-sizing (namespace, virtualization, workload, pod)"
         patch_mco_analytics_flags namespace=false virtualization=false workload=false pod=false
@@ -433,6 +439,7 @@ do_disable() {
 # ManifestWork PrometheusRules with any vendor override, ConfigMaps, and
 # COO/Perses (MCOA mode with right-sizing on).
 # Stdout: the report (errors go to stderr). Reads the cluster only.
+# Returns: 0; 1 the mode could not be read.
 do_status() {
     if ! resource_exists mco "$MCO_NAME"; then
         log_step "Right-Sizing Status"
@@ -447,7 +454,7 @@ do_status() {
 
     # Current mode
     local mode
-    mode=$(get_current_mode)
+    mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; return 1; }
     local annotation
     annotation=$(get_resource_field mco "$MCO_NAME" "" \
         "{.metadata.annotations.${RS_ANNOTATION//./\\.}}" || echo "")
@@ -478,19 +485,18 @@ do_status() {
     if [[ "$mode" == "mcoa" ]]; then
         echo ""
         log_info "AddOnDeploymentConfig:"
-        local adc_json
-        adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" \
-            -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
+        local adc_json adc_unset=""
+        adc_json=$(mcoa_adc_json) || { adc_json=""; adc_unset="unknown (could not be read)"; }
         local ns_adc virt_adc wl_adc pod_adc
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null)
         virt_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformVirtualizationRightSizing") | .value' 2>/dev/null)
         wl_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' 2>/dev/null)
         pod_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformPodRightSizing") | .value' 2>/dev/null)
-        log_info "  platformNamespaceRightSizing:      ${ns_adc:-not set (auto-enables)}"
-        log_info "  platformVirtualizationRightSizing: ${virt_adc:-not set (auto-enables)}"
+        log_info "  platformNamespaceRightSizing:      ${ns_adc:-${adc_unset:-not set (auto-enables)}}"
+        log_info "  platformVirtualizationRightSizing: ${virt_adc:-${adc_unset:-not set (auto-enables)}}"
         if workload_pod_rs_supported || [[ -n "$wl_adc" || -n "$pod_adc" ]]; then
-            log_info "  platformWorkloadRightSizing:       ${wl_adc:-not set}"
-            log_info "  platformPodRightSizing:            ${pod_adc:-not set}"
+            log_info "  platformWorkloadRightSizing:       ${wl_adc:-${adc_unset:-not set}}"
+            log_info "  platformPodRightSizing:            ${pod_adc:-${adc_unset:-not set}}"
         fi
 
         # MCA specHash check. The ManagedClusters are read once, here, for this

@@ -262,6 +262,14 @@ cleanup_stuck_manifestworks() {
     fi
 }
 
+# Install the observability stack (namespace, pull secret, object storage, MCO CR)
+# and wait for MCO to be Ready. An existing thanos-object-storage secret is kept.
+# Args: --skip-object-store (or --skip-minio), --enable-rightsizing, --mcoa-mode,
+#   --force-cleanup-mw, --wait-timeout <seconds>. An unknown one exits 1.
+# Cluster changes: applies the manifests; with --force-cleanup-mw removes the
+#   finalizers of stuck MCOA ManifestWorks and restarts MCOA; with
+#   --enable-rightsizing or --mcoa-mode runs rs-mode-switch.
+# Returns: 0, also when MCO is not Ready in time (logged as a warning).
 do_install() {
     local skip_object_store=false
     local enable_rs=false
@@ -315,8 +323,9 @@ EOF
     # An existing thanos-object-storage secret is kept as-is: `uninstall` keeps
     # storage, and rs-e2e reinstalls unattended, so overwriting it would silently
     # move MCO to empty storage (e.g. from external S3 to in-cluster SeaweedFS).
+    # A secret that cannot be read counts as existing.
     local keep_secret=false existing_endpoint=""
-    if resource_exists secret thanos-object-storage "$OBS_NAMESPACE"; then
+    if ! not_resource_exists secret thanos-object-storage "$OBS_NAMESPACE"; then
         keep_secret=true
         existing_endpoint=$(existing_storage_endpoint)
     fi
@@ -409,10 +418,12 @@ EOF
     print_separator
 }
 
+# Delete the MCO CR after a confirmation, then check that the right-sizing
+# resources of the mode it ran in are gone (verify_rs_cleanup).
 do_uninstall() {
     log_step "Removing MCO CR"
 
-    if resource_exists mco "$MCO_NAME"; then
+    if ! not_resource_exists mco "$MCO_NAME"; then
         # Read RS mode BEFORE deletion — MCO CR annotation is gone after delete
         local rs_mode
         if release_is_5x; then

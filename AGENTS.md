@@ -71,13 +71,15 @@ Stand-alone helpers (Python) live in `utility/`; see `utility/README.md`. They d
 - Use `$KUBE_CLI` (auto-detected `oc`/`kubectl`), never hardcode `oc` or `kubectl`
 - Use `--context=hub` for hub operations, `--context=` flag for spoke — do NOT `switch_context` to spoke
 - Use `log_info`, `log_success`, `log_warn`, `log_error`, `log_step`, `log_substep` from common.sh
-- Use `resource_exists`, `get_resource_field`, `confirm`, `switch_context` helpers
+- Use `resource_exists`, `not_resource_exists`, `get_resource_field`, `confirm`, `switch_context` helpers. `resource_exists` takes a failed read for "does not exist", so before a write or a delete ask `not_resource_exists`
 - Save and restore original kubeconfig context on EXIT via trap
 
 ### Known Bash Pitfalls (already fixed, don't reintroduce)
 
 - Use `grep ... >/dev/null` instead of `grep -q` when piped with `set -o pipefail` (grep -q causes SIGPIPE/exit 141)
-- Use `|| true` not `|| echo 0` after `grep -c` (grep -c outputs its count to stdout even on no-match; `|| echo 0` doubles it)
+- Use `|| true` not `|| echo 0` after `grep -c` (grep -c outputs its count to stdout even on no-match; `|| echo 0` doubles it). Same after `cmd | wc -l`: with `pipefail` a failed `cmd` gives two zeros, and the number test on them is false
+- Write `${arr[@]+"${arr[@]}"}` for an array that can be empty (macOS bash 3.2 with `set -u` aborts on `"${arr[@]}"`)
+- Start an EXIT handler that must finish with `trap '' INT TERM HUP PIPE`, and send its output through `cat` as `e2e_on_exit` does (Ctrl-C on `script | tee log` also ends `tee`, and the handler's next line of output would end the handler)
 - Use `subscription.operators.coreos.com` for OLM subscriptions (ACM registers its own `Subscription` CRD under `apps.open-cluster-management.io`, causing API group collision)
 - Send log messages to stderr (`>&2`) inside functions whose stdout is captured by command substitution
 - Use `$KUBE_CLI --request-timeout=10s` instead of `timeout 10 $KUBE_CLI` (macOS lacks GNU `timeout`; exit 127 silently breaks conditionals)

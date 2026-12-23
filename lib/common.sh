@@ -114,7 +114,7 @@ kube_retry() {
     while true; do
         rc=0
         out=$("$@" 2>"$stderr_file") || rc=$?
-        if [[ $rc -ne 0 ]] && grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
+        if [[ $rc -ne 0 ]] && grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|was refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
             attempt=$((attempt + 1))
             if [[ $attempt -le $max_retries ]]; then
                 local delay=$((2 ** attempt))
@@ -130,38 +130,32 @@ kube_retry() {
     done
 }
 
-# Apply JSON content with retry on transient API errors.
-# Pipes content on each attempt so stdin is never exhausted.
-# Usage: kube_apply_json "$json_content"
-kube_apply_json() {
-    local content="$1"
-    local max_retries=3 attempt=0 rc stderr_file
-    stderr_file=$(mktemp) || return 1
-    while true; do
-        echo "$content" | $KUBE_CLI apply -f - 2>"$stderr_file"
-        rc=$?
-        if [[ $rc -eq 0 ]]; then
-            cat "$stderr_file" >&2; rm -f "$stderr_file"; return 0
-        fi
-        if grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
-            attempt=$((attempt + 1))
-            if [[ $attempt -le $max_retries ]]; then
-                local delay=$((2 ** attempt))
-                log_warn "Transient API error (attempt $attempt/$max_retries), retrying in ${delay}s..." >&2
-                sleep "$delay"; continue
-            fi
-        fi
-        cat "$stderr_file" >&2; rm -f "$stderr_file"; return $rc
-    done
-}
-
-# Check if a resource exists
+# Check if a resource exists. A failed read counts as "does not exist", so before a
+# write or a delete ask not_resource_exists instead.
+# Args: type, name, optional namespace.
+# Returns: 0 it exists; non-zero it does not, or the read failed.
 resource_exists() {
     local type="$1" name="$2" namespace="${3:-}"
     if [[ -n "$namespace" ]]; then
         $KUBE_CLI get "$type" "$name" -n "$namespace" &>/dev/null
     else
         $KUBE_CLI get "$type" "$name" &>/dev/null
+    fi
+}
+
+# Whether a resource does not exist: the read worked and found nothing. A type
+# without a CRD has no resources either (Policy, when ACM runs without GRC). Not
+# `! resource_exists`, which would take a failed read for "does not exist".
+# Args: type, name, optional namespace.
+# Returns: 0 it does not exist; 1 it exists, or the read failed.
+not_resource_exists() {
+    local out
+    if out=$(kube_retry $KUBE_CLI get "$1" "$2" ${3:+-n "$3"} --ignore-not-found -o name \
+            --request-timeout=15s 2>/dev/null); then
+        [[ -z "$out" ]]
+    else
+        out=$($KUBE_CLI get "$1" "$2" ${3:+-n "$3"} --request-timeout=15s 2>&1 >/dev/null) || true
+        [[ "$out" == *"doesn't have a resource type"* ]]
     fi
 }
 
@@ -287,17 +281,6 @@ workload_pod_rs_supported() {
         log_warn "Could not read the MCO CRD for workload right-sizing" >&2
     fi
     return 2
-}
-
-# require_workload_pod_rs_decision stops a mutating caller when the CRD read failed.
-# Returns: 0 supported; 1 unsupported; 2 unknown (already logged).
-require_workload_pod_rs_decision() {
-    local rc=0
-    workload_pod_rs_supported || rc=$?
-    if [[ $rc -eq 2 ]]; then
-        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
-    fi
-    return "$rc"
 }
 
 # patch_mco_analytics_flags namespace=true virtualization=false [workload=true] [pod=false]
@@ -900,6 +883,27 @@ release_is_5x()  { [[ "$RS_RELEASE" == 5.* ]]; }
 release_is_217() { [[ "$RS_RELEASE" == "2.17" ]]; }
 release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }
 
+# Print the right-sizing mode: "mcoa" on 5.x, "mco" on 2.16; on 2.17 "mcoa" when
+# the MCO CR has the right-sizing-capable annotation, else "mco".
+# Returns: 0; 1 the MCO CR could not be read (the error of oc goes to stderr, no
+#   mode is printed).
+get_current_mode() {
+    if release_is_5x;  then echo "mcoa"; return; fi
+    if release_is_216; then echo "mco";  return; fi
+    local annotation
+    annotation=$(kube_retry $KUBE_CLI get mco "$MCO_NAME" --request-timeout=15s \
+        -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}") || return 1
+    if [[ -n "$annotation" ]]; then echo "mcoa"; else echo "mco"; fi
+}
+
+# Print the AddOnDeploymentConfig of the MCOA addon as JSON.
+# Stdout: the object; nothing when it does not exist.
+# Returns: 0 read, or it does not exist; non-zero the read failed.
+mcoa_adc_json() {
+    kube_retry $KUBE_CLI get addondeploymentconfig "$MCOA_NAME" -n "$OBS_NAMESPACE" -o json \
+        --ignore-not-found --request-timeout=20s 2>/dev/null
+}
+
 # ── MCOA vendor (OpenShift or not) ──
 # MCOA renders right-sizing PrometheusRules for OpenShift clusters only, so a
 # non-OpenShift cluster with none is correct. rs-e2e, rs-status, rs-mode-switch,
@@ -919,10 +923,8 @@ VENDOR_TRIGGER_LABEL="rs-e2e-vendor-trigger"
 
 # IsOpenShiftVendor (MCOA internal/addon/common/managedcluster.go): a non-empty
 # mcoa-override-vendor annotation decides; otherwise the vendor label, the
-# openshiftVersion label or the id.openshift.io claim. Shared by the
-# target-scoped checks of rs-e2e phases 10b-10d, by mc_openshift_names, by
-# rs-e2e phase 9f and by mc_vendor_json, so an override is understood
-# everywhere.
+# openshiftVersion label or the id.openshift.io claim. Every vendor decision goes
+# through it, so an override is understood everywhere.
 # Input: an object with .labels, .annotations and .claims.
 MCOA_VENDOR_JQ='
 def is_openshift:

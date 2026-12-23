@@ -18,6 +18,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
 
+# Print the help text.
 usage() {
     echo "Usage: $(basename "$0") [command] [options]"
     echo ""
@@ -761,57 +762,32 @@ do_analyze() {
         echo ""
         log_step "Spoke PrometheusRules"
 
-        local ns_pr virt_pr spoke_vendor="unknown"
-        ns_pr=$(grep "acm-rs-namespace" "$spoke_pr_file" 2>/dev/null || true)
-        virt_pr=$(grep "acm-rs-virt" "$spoke_pr_file" 2>/dev/null || true)
+        local spoke_vendor="unknown" entry enabled label level pattern spoke_pr
         # MCOA renders no RS PrometheusRules for a non-OpenShift spoke. An
         # unknown vendor counts as OpenShift, as in the ManifestWork check.
         if [[ "$mode" == "mcoa" ]]; then
             spoke_vendor=$(must_gather_spoke_vendor "$dir" "$vendors")
         fi
 
-        if [[ "$ns_enabled" == "true" ]]; then
-            if [[ -n "$ns_pr" && "$spoke_vendor" == "non-openshift" ]]; then
-                log_warn "Namespace PrometheusRule on spoke: exists (non-OpenShift: MCOA should render none)"
+        for entry in "$ns_enabled|Namespace|namespace|acm-rs-namespace" \
+            "$virt_enabled|Virtualization|virtualization|acm-rs-virt" \
+            "$wl_enabled|Workload|workload|$RS_WORKLOAD_PROMETHEUSRULE" \
+            "$pod_enabled|Pod|pod|$RS_POD_PROMETHEUSRULE"; do
+            IFS='|' read -r enabled label level pattern <<< "$entry"
+            [[ "$enabled" == "true" ]] || continue
+            spoke_pr=$(grep -F "$pattern" "$spoke_pr_file" 2>/dev/null || true)
+            if [[ -n "$spoke_pr" && "$spoke_vendor" == "non-openshift" ]]; then
+                log_warn "$label PrometheusRule on spoke: exists (non-OpenShift: MCOA should render none)"
                 ((warnings++)) || true
-            elif [[ -n "$ns_pr" ]]; then
-                log_success "Namespace PrometheusRule on spoke: exists"
+            elif [[ -n "$spoke_pr" ]]; then
+                log_success "$label PrometheusRule on spoke: exists"
             elif [[ "$spoke_vendor" == "non-openshift" ]]; then
-                log_info "Namespace PrometheusRule on spoke: none (non-OpenShift: MCOA renders none)"
+                log_info "$label PrometheusRule on spoke: none (non-OpenShift: MCOA renders none)"
             else
-                log_error "Namespace PrometheusRule on spoke: missing (namespace RS is enabled)"
+                log_error "$label PrometheusRule on spoke: missing ($level RS is enabled; right only when placementConfiguration in the RS ConfigMaps leaves this cluster out)"
                 ((findings++)) || true
             fi
-        fi
-        if [[ "$virt_enabled" == "true" ]]; then
-            if [[ -n "$virt_pr" && "$spoke_vendor" == "non-openshift" ]]; then
-                log_warn "Virtualization PrometheusRule on spoke: exists (non-OpenShift: MCOA should render none)"
-                ((warnings++)) || true
-            elif [[ -n "$virt_pr" ]]; then
-                log_success "Virtualization PrometheusRule on spoke: exists"
-            elif [[ "$spoke_vendor" == "non-openshift" ]]; then
-                log_info "Virtualization PrometheusRule on spoke: none (non-OpenShift: MCOA renders none)"
-            else
-                log_error "Virtualization PrometheusRule on spoke: missing (virtualization RS is enabled)"
-                ((findings++)) || true
-            fi
-        fi
-        if [[ "$wl_enabled" == "true" ]]; then
-            if grep -F "$RS_WORKLOAD_PROMETHEUSRULE" "$spoke_pr_file" >/dev/null 2>&1; then
-                log_success "Workload PrometheusRule on spoke: exists"
-            else
-                log_error "Workload PrometheusRule on spoke: missing (workload RS is enabled)"
-                ((findings++)) || true
-            fi
-        fi
-        if [[ "$pod_enabled" == "true" ]]; then
-            if grep -F "$RS_POD_PROMETHEUSRULE" "$spoke_pr_file" >/dev/null 2>&1; then
-                log_success "Pod PrometheusRule on spoke: exists"
-            else
-                log_error "Pod PrometheusRule on spoke: missing (pod RS is enabled)"
-                ((findings++)) || true
-            fi
-        fi
+        done
     fi
 
     # =====================================================================

@@ -68,6 +68,7 @@ MCO_READY=""
 # CLI
 # =============================================================================
 
+# Print the help text.
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
@@ -95,6 +96,8 @@ Examples:
 EOF
 }
 
+# Read the command line. Args: the script arguments.
+# Globals: sets the options they name, such as RS_RELEASE. Exits 1 on a bad one.
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -456,21 +459,35 @@ check_mca_crd_terminating() {
     fi
 }
 
+# Check that the operator behind the Perses dashboards is installed and that there
+# are dashboards. Only MCOA mode with a right-sizing feature on needs them: always
+# on 5.x, on 2.17 when the MCO CR has the right-sizing-capable annotation.
 check_coo_perses() {
-    # Only check in MCOA mode
-    local annotation
+    local annotation rs_enabled coo_ns coo_csv=""
     annotation=$($KUBE_CLI get mco "$MCO_NAME" \
         -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
         --request-timeout=10s 2>/dev/null || echo "")
 
-    if [[ -z "$annotation" ]]; then
+    if [[ -z "$annotation" ]] && ! release_is_5x; then
         record_skip "COO/Perses: MCO mode (not applicable)"
         return
     fi
+    if ! rs_enabled=$(rs_enabled_configmaps); then
+        record_skip "COO/Perses: could not read the MCO CR"
+        return
+    fi
+    if [[ -z "$rs_enabled" ]]; then
+        record_skip "COO/Perses: right-sizing is off (not applicable)"
+        return
+    fi
 
-    local coo_csv
-    coo_csv=$($KUBE_CLI get csv -n openshift-operators --no-headers \
-        --request-timeout=10s 2>/dev/null | grep 'cluster-observability-operator' | head -1 || echo "")
+    # MCOA installs it in the first namespace; an older or manual install can be
+    # in the second.
+    for coo_ns in openshift-cluster-observability-operator openshift-operators; do
+        coo_csv=$($KUBE_CLI get csv -n "$coo_ns" --no-headers \
+            --request-timeout=10s 2>/dev/null | grep 'cluster-observability-operator' | head -1 || true)
+        [[ -z "$coo_csv" ]] || break
+    done
 
     if [[ -z "$coo_csv" ]]; then
         add_issue "WARN" "COO not installed (required for Perses dashboards in MCOA mode)" \
@@ -478,7 +495,7 @@ check_coo_perses() {
     else
         local perses_count
         perses_count=$($KUBE_CLI get persesdashboard -A --no-headers \
-            --request-timeout=10s 2>/dev/null | wc -l | tr -d ' ' || echo "0")
+            --request-timeout=10s 2>/dev/null | wc -l | tr -d ' ' || true)
         if [[ "$perses_count" -eq 0 ]]; then
             add_issue "WARN" "COO installed but no Perses dashboards found" \
                 "Check: oc get persesdashboard -A"
@@ -806,7 +823,7 @@ check_rs_thanos_data() {
         record_skip "RS data in Thanos: namespace, workload and pod right-sizing are off (skipped)"
     elif [[ "$empty" == "true" ]]; then
         add_issue "WARN" "RS data in Thanos: $detail" \
-            "Check spoke metrics-collector (check 12) and Thanos health (check 6). A feature that was just turned on has no series until its 1d rules have run."
+            "Check spoke metrics-collector (check 13) and Thanos health (check 6). A feature that was just turned on has no series until its 1d rules have run."
     else
         record_pass "RS data in Thanos: $detail"
     fi
@@ -816,11 +833,15 @@ check_rs_thanos_data() {
 # Summary
 # =============================================================================
 
+# Print the result of the run: ACM version and hub URL, passed checks per
+# section, then every issue with its note and fix.
+# Globals: reads SECTION_*, ISSUE_*.
+# Stdout: the summary. Returns: 0 always.
 print_summary() {
     local total_fail=0 total_warn=0
 
     # bash 3.2 (macOS) treats "${arr[@]}" on an empty array as unbound under `set -u`,
-    # so a clean run with zero issues would abort here. Guard like line 747 does.
+    # so without the ${arr[@]+...} guard a clean run with zero issues would abort here.
     for sev in ${ISSUE_SEVERITIES[@]+"${ISSUE_SEVERITIES[@]}"}; do
         [[ "$sev" == "FAIL" ]] && ((total_fail++)) || true
         [[ "$sev" == "WARN" ]] && ((total_warn++)) || true

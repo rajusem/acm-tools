@@ -1,33 +1,38 @@
-"""Offline regression coverage for the rs-e2e phase 9f helpers and the UIPlugin ACM check.
+"""Offline regression coverage for the rs-e2e phase 9f helpers, the UIPlugin ACM
+check, and the right-sizing flags and ConfigMaps a run changes and restores.
 
 The helpers run as real Bash, extracted from bin/rs-e2e, against a fake
 $KUBE_CLI shell function that serves JSON fixtures and records every call.
 PhaseTests also run the whole of phase_9f against a simulated MCOA that
 re-renders the ManifestWork when the ManagedCluster labels change, as the
-ACM 5.0 MCOA does.
+ACM 5.0 MCOA does. FeatureStateTests use a simulated MCO that deletes the
+ConfigMap of a disabled feature and recreates it with the defaults, and
+FeaturePhaseTests run whole phases against it.
 """
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "bin/rs-e2e").read_text()
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # Helpers under test, in dependency order.
 FUNCTIONS = [
     "expand_phase_ranges", "apply_release_phase_defaults", "wait_until",
-    "get_current_mode", "ensure_mode",
+    "ensure_mode",
     "mc_openshift_names", "mc_is_openshift", "mcoa_mw_json", "mcoa_mw_vendor_summary",
     "mcoa_mw_rule_count", "mcoa_mw_rule_count_is", "mcoa_mw_nonocp_rendered", "mcoa_mw_rules_settled",
     "mcoa_mw_applied_current", "mcoa_mw_feedback_names", "mcoa_mw_feedback_line",
     "mcoa_mw_feedback_has", "mcoa_mw_feedback_lacks",
     "mcoa_mca_available", "mcoa_mca_is_available", "mcoa_mca_stably_available", "mcoa_mca_message",
     "mcoa_adc_flag", "summary_count", "assert_count_dropped", "assert_summary_dropped",
-    "count_mw_prometheusrules", "mw_prometheusrules_settled",
+    "count_mw_prometheusrules", "mcoa_addons_in_place", "mw_prometheusrules_settled",
     "verify_all_rs_resources_exist", "verify_all_rs_resources_deleted",
     "vendor_override_leftover", "set_vendor_override",
     "lift_vendor_override", "lift_leftover_vendor_overrides", "restore_vendor_override",
@@ -36,6 +41,23 @@ FUNCTIONS = [
     "assert_bind_unproxied", "pick_vendor_spoke", "phase_9f",
     "vendor_not_covered", "lift_vendor_override_or_stop",
     "format_duration", "record_result", "phase_selected", "run_phase",
+    "mcoa_rs_snapshot", "mcoa_rs_rule_eval", "rs_features_match",
+    "capture_rs_feature_state", "patch_rs_config_data", "unset_rs_config_data",
+    "patch_rs_rule_config_blob", "restore_rs_rule_config", "restore_rs_placement",
+    "capture_rs_rule_configs", "capture_rs_originals", "patch_rs_features", "patch_rs_all_off",
+    "patch_rs_baseline", "patch_rs_ns_virt", "patch_rs_namespace_binding",
+    "wl_pod_support_state", "ensure_rs_baseline", "mco_is_ready", "ensure_mco_installed", "adc_not_mco_mode",
+    "mco_placements_ready", "policy_contains",
+    "patch_incident_detection", "restore_incident_detection",
+    "restore_captured_rs_configs", "print_captured_rs_state", "restore_captured_rs_state", "e2e_profile_patch",
+    "e2e_profile_restore", "e2e_restore_pending", "hub_api_answers", "stop_thanos_port_forward", "e2e_on_exit",
+    "verify_adc_state", "verify_adc_delegation",
+    "namespace_spoke_cluster_name", "rs_recommendation_percentage", "check_ideal_range_recommendation",
+    "assert_exists", "assert_not_exists", "wait_for_reconcile", "verify_adc_flags", "mw_namespace_rule_clusters",
+    "patch_rs_rule_config", "mcoa_rs_rule_ok", "mcoa_manifestwork_rule_has_percentage",
+    "phase_0", "phase_0a", "phase_1", "phase_2a", "phase_2e", "phase_3", "phase_4", "phase_4a", "phase_5", "phase_6", "phase_7", "phase_8",
+    "phase_9a", "phase_9b", "phase_9d", "phase_9e", "phase_10a", "phase_11", "phase_12", "phase_13", "phase_14", "phase_15", "phase_16", "phase_21b",
+    "rs_interval_phase_abort", "patch_rs_intervals", "phase_10c",
 ]
 
 # A fake kubectl. Fixtures live in $FAKE:
@@ -43,7 +65,8 @@ FUNCTIONS = [
 #   mcs.json     a ManagedCluster list, served by name, by -l label and whole;
 #   mw.json      the ManifestWork list (mw_<namespace>.json wins when present);
 #   mca_<ns>.json, adc.json, crd, uiplugin.json (uiplugin.<n>.json for the
-#                n-th read, uiplugin.<n>.fail to fail it).
+#                n-th read, uiplugin.<n>.fail to fail it);
+#   mcas.json    the ManagedClusterAddOns of all clusters (none when absent).
 # A file named fail_<verb>_<kind> makes that call fail; fail_mc_list_json fails
 # only the whole-list JSON read of ManagedClusters (names still list).
 # In namespace <ns>: fail_mw_list_<ns> fails the ManifestWork list,
@@ -120,11 +143,17 @@ fake_kube() {
                 mv "$FAKE/mc.tmp" "$FAKE/mc.json"
             fi ;;
         "get managedclusteraddon")
-            if [[ -e "$FAKE/mca_$ns.json" ]]; then cat "$FAKE/mca_$ns.json"
+            if [[ " $* " == *" -A "* ]]; then
+                if [[ -e "$FAKE/mcas.json" ]]; then cat "$FAKE/mcas.json"; else echo '{"items": []}'; fi
+            elif [[ -e "$FAKE/mca_$ns.json" ]]; then cat "$FAKE/mca_$ns.json"
             elif [[ " $* " != *" --ignore-not-found "* ]]; then return 1
             fi ;;
-        "get addondeploymentconfig") [[ -e "$FAKE/adc.json" ]] || return 1; cat "$FAKE/adc.json" ;;
+        "get addondeploymentconfig")
+            if [[ -e "$FAKE/adc.json" ]]; then cat "$FAKE/adc.json"
+            elif [[ " $* " != *" --ignore-not-found "* ]]; then return 1
+            fi ;;
         "get crd") [[ -e "$FAKE/crd" ]] && echo "customresourcedefinition/$name"; return 0 ;;
+        "explain "*) echo 'error: field "workloadRightSizingRecommendation" does not exist' >&2; return 1 ;;
         "get uiplugin")
             local n=1
             if [[ -e "$FAKE/uip_n" ]]; then n=$(( $(cat "$FAKE/uip_n") + 1 )); fi
@@ -193,6 +222,195 @@ patch_rs_features() { echo "patch_rs_features $*" >> "$FAKE/calls"; return 0; }
 '''
 
 
+# A simulated MCO and MCOA for the feature flags. hub.json holds the analytics
+# block and the mode annotation of the MCO CR, and the data of the right-sizing
+# ConfigMaps. A flag that goes off deletes its ConfigMap and one that goes on
+# creates it with the defaults, OPERATOR_DELAY simulated seconds after the patch.
+# In MCO mode a feature that has its ConfigMap has a Policy, a Placement and a
+# PlacementBinding in its namespaceBinding. In MCOA mode it has none, and with the
+# file mcoa the ADC and the ManifestWorks follow the flags and the ConfigMaps: a
+# rule goes to every OpenShift cluster, or only to those that match the filter of
+# phase 8 or local-cluster when its placement names one of them.
+# old_crd is an MCO CRD without the workload and pod fields, gone_mco a hub
+# without the MCO CR, no_crd_<kind> one without that CRD. fail_<verb>_<kind> and
+# fail_get_<kind>_<name> fail that call, fail_install and fail_uninstall that of
+# setup-observability; drop_<verb>_<kind> fails only the next one, like a lost
+# connection. refuse holds a regular expression: a patch or an annotate that
+# matches it fails. signal_on_patch_mco holds the signal that each flag patch
+# sends to the script. Another context than the hub is a spoke. Every other kind
+# goes to fake_kube.
+FEATURE_HUB = r'''
+RS_FEATURE_CMS='{"namespaceRightSizingRecommendation": "rs-namespace-config",
+    "virtualizationRightSizingRecommendation": "rs-virt-config",
+    "workloadRightSizingRecommendation": "rs-workload-config",
+    "podRightSizingRecommendation": "rs-pod-config"}'
+RS_DEFAULTS='{"prometheusRuleConfig": "recommendationPercentage: 110\n", "placementConfiguration": "spec: {}\n"}'
+SCRIPT_DIR=/nonexistent
+sleep() { SECONDS=$((SECONDS + ${1%.*})); }
+# What the phases call as "$SCRIPT_DIR/setup-observability". A new MCO CR has the defaults.
+function /nonexistent/setup-observability {
+    echo "setup-observability $*" >> "$FAKE/calls"
+    [[ ! -e "$FAKE/fail_$1" ]] || return 1
+    if [[ "$1" == uninstall ]]; then
+        : > "$FAKE/gone_mco"
+        hub_edit '.cms = {} | .queue = []'
+    else
+        rm -f "${FAKE:?}/gone_mco"
+        hub_edit --argjson cms "$RS_FEATURE_CMS" --argjson fill "$RS_DEFAULTS" '.annotation = "" | .queue = [] |
+            .analytics |= map_values({enabled: true}) | .cms = (.analytics | with_entries({key: $cms[.key], value: $fill}))'
+    fi
+}
+hub_edit() {
+    jq "$@" "$FAKE/hub.json" > "$FAKE/hub.tmp"
+    mv "$FAKE/hub.tmp" "$FAKE/hub.json"
+}
+# "true" or "false": 5.x is always in MCOA mode, 2.17 when the MCO CR has the annotation.
+hub_is_mcoa() { if [[ "$RS_RELEASE" == 5.* ]]; then echo true; else jq '.annotation != ""' "$FAKE/hub.json"; fi; }
+mcoa_render_adc() {
+    jq --argjson mcoa "$(hub_is_mcoa)" '{spec: {customizedVariables: ([{name: "rightSizingDelegated", value: "\($mcoa)"}] +
+        [.analytics | to_entries[] |
+         {name: ("platform" + (.key[:1] | ascii_upcase) + (.key[1:] | rtrimstr("Recommendation"))),
+          value: (if $mcoa and .value.enabled then "enabled" else "disabled" end)}])}}' "$FAKE/hub.json" > "$FAKE/adc.json"
+}
+mcoa_render_manifestwork() {
+    jq -n --arg mc "$1" --argjson mcoa "$(hub_is_mcoa)" --slurpfile hub "$FAKE/hub.json" --slurpfile mcs "$FAKE/mcs.json" '
+        ($mcs[0].items[] | select(.metadata.name == $mc) | .metadata.labels) as $labels |
+        [("namespace", "virt", "workload", "pod") as $f |
+         $hub[0].cms["rs-\($f)-config"] | select($mcoa and . != null and $labels.vendor == "OpenShift") |
+         (.placementConfiguration // "") as $placement |
+         select(($placement | contains("rs-e2e-filter") | not) or $labels["rs-e2e-filter"] == "selected") |
+         select(($placement | contains("local-cluster") | not) or $labels["local-cluster"] == "true") |
+         ([.prometheusRuleConfig // "" | scan("recommendationPercentage: ([0-9]+)")[]][0] // "110") as $percentage |
+         {kind: "PrometheusRule", metadata: {name: "acm-rs-\($f)-prometheus-rules"},
+          spec: {groups: [{name: "g", rules: [{expr: "usage * (\($percentage)/100)"}]}]}}] |
+        {items: [{metadata: {name: "addon-multicluster-observability-addon-deploy-0"},
+                  spec: {workload: {manifests: .}}}]}' > "$FAKE/mw_$1.json"
+}
+hub_kube() {
+    if [[ "$1" == --context=* && "$1" != "--context=$HUB_CONTEXT" ]]; then
+        [[ "$2 $3" != "get prometheusrule" ]] || echo "acm-rs-namespace-prometheus-rules   1d"
+        return 0
+    fi
+    [[ "$1" != --context=* ]] || shift
+    local verb="$1" kind="${2:-}" name="${3:-}" args=" $* " patch="" ns="" prev="" a
+    for a in "$@"; do
+        case "$prev" in -p) patch="$a" ;; -n) ns="$a" ;; esac
+        prev="$a"
+    done
+    [[ "$(< "$FAKE/hub.json")" == *'"queue": []'* ]] || \
+        hub_edit --argjson now "$SECONDS" --argjson cms "$RS_FEATURE_CMS" --argjson fill "$RS_DEFAULTS" '
+        reduce (.queue[] | select(.at <= $now)) as $q (.;
+            reduce ($cms | to_entries[]) as $f (.;
+                if $q.analytics[$f.key].enabled then .cms[$f.value] //= $fill else del(.cms[$f.value]) end)) |
+        .queue |= map(select(.at > $now))'
+    if [[ "$verb $kind" != "label managedcluster" ]]; then
+        if [[ -e "$FAKE/mcoa" ]]; then
+            case "$kind" in
+                manifestwork*) mcoa_render_manifestwork "$ns" ;;
+                addondeploymentconfig)
+                    mcoa_render_adc
+                    if [[ "$args" == *" -o jsonpath="* ]]; then   # adc_not_mco_mode reads this one value
+                        jq -j '.spec.customizedVariables[] | select(.name == "platformNamespaceRightSizing") | .value' \
+                            "$FAKE/adc.json"
+                        return
+                    fi ;;
+            esac
+        fi
+        case "$kind" in managedcluster|managedclusteraddon|manifestwork*|addondeploymentconfig) fake_kube "$@"; return ;; esac
+    fi
+    echo "$*" >> "$FAKE/calls"
+    if [[ -e "$FAKE/fail_${verb}_$kind" || -e "$FAKE/fail_${verb}_${kind}_$name" ]]; then return 1; fi
+    if [[ -e "$FAKE/drop_${verb}_$kind" ]]; then
+        rm -f "${FAKE:?}/drop_${verb}_$kind"
+        echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2
+        return 1
+    fi
+    if [[ -e "$FAKE/no_crd_$kind" ]]; then
+        echo "error: the server doesn't have a resource type \"$kind\"" >&2
+        return 1
+    fi
+    if [[ "$verb" == patch || "$verb" == annotate ]] && [[ -e "$FAKE/refuse" ]] &&
+            grep -E -f "$FAKE/refuse" <<< "$*" >/dev/null; then
+        return 1
+    fi
+    case "$verb $kind" in
+        "explain "*)
+            [[ -e "$FAKE/old_crd" ]] || return 0
+            echo 'error: field "workloadRightSizingRecommendation" does not exist' >&2
+            return 1 ;;
+        "get mco")
+            if [[ -e "$FAKE/gone_mco" ]]; then
+                [[ "$args" == *" --ignore-not-found "* ]]
+            elif [[ "$args" == *" -o name "* ]]; then
+                echo "multiclusterobservability.observability.open-cluster-management.io/$name"
+            elif [[ "$args" == *'@.type=="Ready"'* ]]; then
+                echo True
+            elif [[ "$args" == *'jsonpath={.metadata.annotations'* ]]; then
+                jq -j .annotation "$FAKE/hub.json"
+            elif [[ "$args" == *'jsonpath={.spec.capabilities.platform'* ]]; then
+                a="${args#*jsonpath=}"
+                a=$(sed -E 's/\{\.spec\.capabilities\.platform([^}]*)\}/\\(\1 | if . == null then "" else . end)/g' <<< "${a%% *}")
+                jq -j "\"$a\"" "$FAKE/hub.json"
+            fi ;;
+        "patch mco")
+            if [[ -e "$FAKE/signal_on_patch_mco" ]]; then kill -"$(cat "$FAKE/signal_on_patch_mco")" $$; fi
+            hub_edit --argjson p "$patch" --argjson at "$((SECONDS + ${OPERATOR_DELAY:-0}))" '
+                .analytics *= $p.spec.capabilities.platform.analytics |
+                .queue += [{at: $at, analytics: .analytics}]' ;;
+        "annotate mco")   # <key>=<value>, or <key>- to remove it
+            a=""
+            if [[ "$4" == *=* ]]; then a="${4#*=}"; fi
+            hub_edit --arg a "$a" '.annotation = $a' ;;
+        "get policy"|"get placement"|"get placementbinding")
+            a=namespace
+            if [[ "$name" == rs-virt-* ]]; then a=virt; fi
+            if [[ "$(hub_is_mcoa)" == true ]] || ! jq -e --arg f "$a" --arg ns "$ns" --arg default "$GLOBAL_SET_NAMESPACE" '
+                    .cms["rs-\($f)-config"] != null and
+                    (.analytics | to_entries[] | select(.key | startswith($f)) | .value.namespaceBinding // "" |
+                     if . == "" then $default else . end) == $ns' "$FAKE/hub.json" >/dev/null; then
+                [[ "$args" == *" --ignore-not-found "* ]]
+            elif [[ "$args" == *" -o name "* ]]; then
+                echo "$kind/$name"
+            elif [[ "$args" == *'{.status.compliant}'* ]]; then
+                echo Compliant
+            fi ;;
+        "get placementdecision") if [[ "$(hub_is_mcoa)" != true ]]; then echo spoke; fi ;;
+        "get deployment")   # the MCOA addon manager
+            [[ "$(hub_is_mcoa)" == true ]] || jq -e .analytics.incidentDetection.enabled "$FAKE/hub.json" >/dev/null ;;
+        "get configmap")
+            if [[ "$name" == -* ]]; then
+                jq -r '.cms | keys[] | "configmap/" + .' "$FAKE/hub.json"
+            elif ! jq -e --arg n "$name" '.cms[$n]' "$FAKE/hub.json" >/dev/null; then
+                [[ "$args" == *" --ignore-not-found "* ]]
+            elif [[ "$args" == *" -o name "* ]]; then
+                echo "configmap/$name"
+            elif [[ "$args" == *' jsonpath={.data.'* ]]; then
+                a="${args#* jsonpath=\{.data.}"
+                jq -j --arg n "$name" --arg key "${a%%\}*}" '.cms[$n][$key] // ""' "$FAKE/hub.json"
+            else
+                jq --arg n "$name" '{data: .cms[$n]}' "$FAKE/hub.json"
+            fi ;;
+        "patch configmap")   # a merge patch, or the JSON patch of phase 10p
+            jq -e --arg n "$name" '.cms[$n]' "$FAKE/hub.json" >/dev/null || return 1
+            hub_edit --arg n "$name" --argjson p "$patch" '
+                (if ($p | type) == "array" then {prometheusRuleConfig: $p[1].value} else $p.data end) as $data |
+                .cms[$n] |= (. * $data | with_entries(select(.value != null)))' ;;
+        "label managedcluster")
+            jq --arg n "$name" --arg l "$4" '.items |= map(if .metadata.name != $n then .
+                elif ($l | endswith("-")) then del(.metadata.labels[$l | rtrimstr("-")])
+                else .metadata.labels[$l | split("=")[0]] = ($l | split("=")[1]) end)' "$FAKE/mcs.json" > "$FAKE/mc.tmp"
+            mv "$FAKE/mc.tmp" "$FAKE/mcs.json" ;;
+        "get mch") echo multiclusterhub ;;
+        "get clustermanagementaddon") [[ "$args" == *" --ignore-not-found "* ]] ;;
+        "get --raw"|"config use-context"|"create namespace"|"delete namespace"|"rollout "*|"cluster-info "|"get pod"|"logs "*) ;;
+        "apply -f") cat >/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+KUBE_CLI=hub_kube
+'''
+
+
 def extract(name):
     """Return one top-level shell definition from bin/rs-e2e: a function or a variable."""
     one_line = re.search(r"^" + name + r"\(\) \{.*\}$", SOURCE, re.M)
@@ -215,8 +433,12 @@ def constants():
                  "E2E_STOP_REASON", "VENDOR_NOT_COVERED", "SELECTED_PHASES", "PHASE_FAIL_REASON",
                  "PHASE_SKIP_REASON", "PHASE_PASS_NOTE", "MW_PR_COUNT", "MW_PR_ERRORS", "MW_PR_MISSING",
                  "RESULT_IDS", "RESULT_NAMES", "RESULT_STATUSES", "RESULT_NOTES", "RESULT_DURATIONS",
-                 "TOTAL_PASS", "TOTAL_FAIL", "TOTAL_SKIP"):
+                 "TOTAL_PASS", "TOTAL_FAIL", "TOTAL_SKIP", "RS_FEATURE_MISMATCHES",
+                 "E2E_STOPPED_VM", "THANOS_PF_PID", "RS_BINDING_TEST_NS", "CURRENT_MODE", "FORCE_MODE"):
         out.append(re.search(r"^" + name + r"=.*$", SOURCE, re.M).group())
+    out += re.findall(r"^E2E_(?:CAPTURED|PROFILE)_\w+=.*$", SOURCE, re.M)
+    for name in ("MCOA_RS_TARGETS_JQ", "MCOA_RS_EVAL_JQ", "MCOA_RS_PERCENTAGE_JQ"):
+        out.append(re.search(r"^" + name + r"=(?:\"\$\w+\")?'\n.*?'$", SOURCE, re.M | re.S).group())
     return "\n".join(out) + "\n"
 
 
@@ -327,6 +549,12 @@ def managedcluster(labels=None, annotations=None, claims=(), name="spoke", joine
                                        "status": "True" if joined else "Unknown"}]}}
 
 
+def terminating_addons(*clusters, name="multicluster-observability-addon"):
+    """The ManagedClusterAddOns of all clusters, being deleted."""
+    return {"items": [{"metadata": {"name": name, "namespace": cluster, "deletionTimestamp": "2026-12-21T00:00:00Z"}}
+                      for cluster in clusters]}
+
+
 def addon(status="True", reason="ProbeAvailable", message="Probe addon available with healthy status"):
     return {"status": {"conditions": [{"type": "Available", "status": status, "reason": reason,
                                        "message": message}]}}
@@ -381,11 +609,13 @@ class Harness(unittest.TestCase):
         return next(i for i in self.get("mcs.json")["items"] if i["metadata"]["name"] == name)
 
     def bash(self, script, **env):
-        """Run a script after the extracted helpers, under the repo's strict mode."""
+        """Run a script after the extracted helpers, under the repo's strict mode. Under nohup, or in
+        the background, a test would inherit ignored signals, and bash cannot trap those."""
         return subprocess.run(
             ["/bin/bash", "-c", 'set -euo pipefail\nsource "$1/lib/common.sh"\n' + self.prelude + script,
              "vendor-test", str(ROOT)],
-            env=dict(self.env, **env), text=True, capture_output=True, timeout=300)
+            env=dict(self.env, **env), text=True, capture_output=True, timeout=300,
+            preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT)])
 
     def out(self, script, **env):
         result = self.bash(script, **env)
@@ -799,6 +1029,20 @@ class VendorTests(Harness):
                 result = self.bash(script, E=expect_zero)
                 self.assertEqual((result.stdout.strip(), result.stderr), (rc, ""))
 
+    def test_wait_until_follows_the_clock_when_a_try_takes_long(self):
+        """On a hub that hangs, one try can take over a minute. A slow hub still gets three of them,
+        and one that answers gets as many as the pauses allow, also when the computer sleeps meanwhile."""
+        script = """sleep() { SECONDS=$((SECONDS + $1 + ASLEEP)); }
+            try() { echo x >> "$FAKE/tries"; SECONDS=$((SECONDS + TAKES)); [[ $(wc -l < "$FAKE/tries") -eq $GOOD ]]; }
+            rc=0; wait_until 90 5 "it" try || rc=$?
+            echo "$rc $(grep -c x "$FAKE/tries")" """
+        for takes, asleep, good, result in (
+                (0, 0, 0, "1 18"), (9, 0, 0, "1 18"), (60, 0, 0, "1 5"), (80, 0, 0, "1 4"), (300, 0, 0, "1 3"),
+                (0, 0, 18, "0 18"), (300, 0, 3, "0 3"), (0, 3600, 0, "1 18"), (0, 3600, 5, "0 5")):
+            with self.subTest(takes=takes, asleep=asleep, good=good):
+                self.put("tries", "")
+                self.assertEqual(self.out(script, TAKES=str(takes), ASLEEP=str(asleep), GOOD=str(good)), result)
+
     def test_a_rule_check_waits_out_a_manifestwork_being_replaced(self):
         """Live on f062b15, phase 9d read the hub's addon ManifestWork during the
         13 s MCOA took to replace it, and failed it as stuck terminating. The
@@ -831,10 +1075,56 @@ class VendorTests(Harness):
         self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=2 sleeps=9", log)
         self.assertEqual(log.count("stuck terminating"), 1, log)
 
+    def test_a_rule_check_waits_for_an_addon_still_to_be_replaced(self):
+        """With every feature off MCOA deletes its addons. Turned on again before
+        that is done, the old ManifestWork shows its rules at once and is replaced
+        up to a minute later: live, phase 9d counted in that gap. The addon of a
+        cluster that is not Available stays terminating and is not waited for."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp"),
+                                        managedcluster(OCP, name="down", joined=False)]})
+        script = '''
+            assert_exists() { :; }
+            n=0
+            sleep() { n=$((n + 1)); if [[ -e "$FAKE/mcas.$n.json" ]]; then mv "$FAKE/mcas.$n.json" "$FAKE/mcas.json"; fi; }
+            rc=0; verify_all_rs_resources_exist mcoa || rc=$?
+            echo "rc=$rc sleeps=$n"
+        '''
+        for name in ("ocp", "down"):
+            self.put(f"mw_{name}.json", manifestworks(render(openshift=True)))
+        self.put("mcas.json", terminating_addons("ocp", "down"))
+        self.put("mcas.3.json", terminating_addons("down"))
+        self.assertEqual(self.out(script).splitlines()[-1], "rc=0 sleeps=3")
+        # One that stays terminating delays the check; it does not fail it.
+        self.put("mcas.json", terminating_addons("ocp"))
+        self.assertEqual(self.out(script).splitlines()[-1], "rc=0 sleeps=9")
+
+    def test_an_addon_is_in_place(self):
+        """No read that fails counts as "nothing to replace"."""
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp"),
+                                        managedcluster(OCP, name="down", joined=False)]})
+        script = 'rc=0; mcoa_addons_in_place || rc=$?; echo "rc=$rc"'
+        for addons, knob, rc in ((terminating_addons(), None, 0), (terminating_addons("down"), None, 0),
+                                 (terminating_addons("ocp"), None, 1), (terminating_addons("down", "ocp"), None, 1),
+                                 (terminating_addons("ocp", name="search-collector"), None, 0),
+                                 ({"items": [{"metadata": {"name": "multicluster-observability-addon",
+                                                           "namespace": "ocp"}}]}, None, 0),
+                                 (terminating_addons(), "fail_get_managedclusteraddon", 1),
+                                 (terminating_addons(), "fail_mc_list_json", 1)):
+            with self.subTest(addons=addons, knob=knob):
+                self.put("mcas.json", addons)
+                if knob:
+                    self.flag(knob)
+                result = self.bash(script)
+                if knob:
+                    (self.fake / knob).unlink()
+                self.assertEqual((result.stdout.strip(), result.stderr), (f"rc={rc}", ""))
+
     def test_a_removal_check_waits_for_the_rules_to_go(self):
         """After a disable or an uninstall, rules MCOA has not removed yet are
-        waited for; only rules that stay are reported as remaining."""
+        waited for; only rules that stay are reported as remaining. The addon
+        may still be terminating then."""
         self.put("mcs.json", {"items": [managedcluster(OCP, name="ocp")]})
+        self.put("mcas.json", terminating_addons("ocp"))
         no_rules = [m for m in render(openshift=True) if m["kind"] != "PrometheusRule"]
         self.put("mw_new.json", manifestworks(no_rules))
         script = '''
@@ -1011,7 +1301,6 @@ class VendorTests(Harness):
         self.assertIn("Could not read", result.stdout + result.stderr)
         self.assertNotIn("ACM block missing", result.stdout + result.stderr)
 
-
     def uiplugin_reads(self):
         path = self.fake / "uip_n"
         return int(path.read_text()) if path.exists() else 0
@@ -1042,6 +1331,846 @@ class VendorTests(Harness):
         self.assertIn("ACM block missing", result.stdout + result.stderr)
         self.assertIn("Perses dashboard check skipped", result.stdout + result.stderr)
         self.assertNotIn("COO CHECKED", result.stdout)
+
+    def test_every_settings_change_is_checked(self):
+        """run_phase runs a phase without `set -e`: after a refused change that
+        nobody checks, the phase would judge a hub it did not change. So every
+        change has a `||`, or ends its function and so returns its status."""
+        # One line for each command: join what a backslash, or the JSON of a -p, continues.
+        source = re.sub(r"\\\n\s*", "", SOURCE)
+        lines = re.sub(r"""(-p ['"]\{)\n.*?\n(\s*\}['"])""", r"\1\2", source, flags=re.S).splitlines()
+        change = re.compile(r"\s+(patch_rs_\w+|unset_rs_config_data|patch_mco_analytics_flags|restore_(?:captured_)?rs_\w+"
+                            r"|\w+_incident_detection|kube_retry \$KUBE_CLI (?:patch|annotate) mco)\b")
+        calls = [i for i, line in enumerate(lines) if change.match(line)]
+        self.assertGreaterEqual(len(calls), 55)
+        for i in calls:
+            with self.subTest(line=lines[i].strip()):
+                self.assertTrue("||" in lines[i] or lines[i + 1] == "}")
+
+
+class FeatureHarness(Harness):
+    """A simulated hub (FEATURE_HUB) with the four right-sizing features."""
+
+    extra = FEATURE_HUB
+    KEYS = ("namespace", "virtualization", "workload", "pod")
+    CMS = ("rs-namespace-config", "rs-virt-config", "rs-workload-config", "rs-pod-config")
+    RULES = ("acm-rs-namespace-prometheus-rules", "acm-rs-virt-prometheus-rules",
+             "acm-rs-workload-prometheus-rules", "acm-rs-pod-prometheus-rules")
+    # With the last line break, as the operator writes them: a plain $(...) would lose it.
+    TUNED = {"prometheusRuleConfig": "recommendationPercentage: 150\n",
+             "placementConfiguration": "spec:\n  numberOfClusters: 2\n"}
+    # A placement that selects the hub only.
+    LOCAL_ONLY = ('spec:\n  predicates:\n  - requiredClusterSelector:\n      labelSelector:\n'
+                  '        matchLabels:\n          local-cluster: "true"\n')
+
+    def hub(self, off=(), old_crd=False, data=None, annotation=""):
+        """A hub with the given features off; the others are on, with settings that are not the defaults.
+        The annotation is the one that puts ACM 2.17 in MCOA mode."""
+        keys = self.KEYS[:2] if old_crd else self.KEYS
+        (self.flag if old_crd else lambda name: (self.fake / name).unlink(missing_ok=True))("old_crd")
+        self.put("hub.json", {
+            "analytics": {k + "RightSizingRecommendation": {"enabled": k not in off} for k in keys},
+            "cms": {cm: dict(data or self.TUNED) for k, cm in zip(keys, self.CMS) if k not in off},
+            "annotation": annotation, "queue": []})
+        self.put("calls", "")
+        return self.get("hub.json")
+
+    def fleet(self, rules):
+        """Two OpenShift clusters and one AKS cluster, each with a ManifestWork that holds rules[name]."""
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="local-cluster"), managedcluster(OCP, name="spoke"),
+                                        managedcluster({"vendor": "AKS"}, name="aks")]})
+        for name in ("local-cluster", "spoke", "aks"):
+            manifests = [{"kind": "PrometheusRule", "metadata": {"name": rule}, "spec": {"groups": [{"name": "g"}]}}
+                         for rule in rules.get(name, ())]
+            self.put(f"mw_{name}.json", manifestworks(manifests))
+
+
+class FeatureStateTests(FeatureHarness):
+    """The right-sizing flags and ConfigMaps a run changes, and what it puts back."""
+
+    # Let the simulated operator finish, so hub.json shows where the hub ends up.
+    SETTLE = '; SECONDS=$((SECONDS + 99)); hub_kube get mco observability'
+
+    def test_the_original_settings_come_back(self):
+        """After an off-and-on, which leaves new ConfigMaps with the defaults, and also
+        from an operator that still has the deletion to do when the restore starts."""
+        restore = 'patch_rs_all_off; sleep 9; patch_rs_baseline; sleep 9; patch_rs_all_off; restore_captured_rs_state'
+        for off, old_crd, delay in (((), False, "0"), ((), False, "7"), (("workload", "pod"), False, "7"),
+                                    (("virtualization",), True, "7"), (self.KEYS, False, "7")):
+            with self.subTest(off=off, old_crd=old_crd, delay=delay):
+                before = self.hub(off, old_crd)
+                result = self.bash(restore + self.SETTLE, OPERATOR_DELAY=delay)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("[WARN]", ANSI.sub("", result.stdout + result.stderr))
+                self.assertEqual(self.get("hub.json"), before)
+                self.assertTrue([c for c in self.calls() if c.startswith("patch mco")])
+
+    def test_an_unreadable_original_changes_nothing(self):
+        """What the run could not put back, it does not change."""
+        for read in ("mco", "configmap_rs-virt-config", "configmap_rs-pod-config"):
+            with self.subTest(read=read):
+                before = self.hub()
+                self.flag("fail_get_" + read)
+                result = self.bash("patch_rs_all_off")
+                (self.fake / ("fail_get_" + read)).unlink()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Could not read the original right-sizing settings", result.stdout + result.stderr)
+                self.assertEqual(self.get("hub.json"), before)
+                self.assertFalse([c for c in self.calls() if c.startswith("patch")])
+        # A flag that is neither true nor false cannot be put back either.
+        for key in self.KEYS:
+            with self.subTest(unset=key):
+                hub = self.hub()
+                del hub["analytics"][key + "RightSizingRecommendation"]["enabled"]
+                self.put("hub.json", hub)
+                self.assertEqual(self.bash("patch_rs_all_off").returncode, 1)
+                self.assertEqual(self.get("hub.json"), hub)
+
+    def test_the_original_namespace_binding_comes_back(self):
+        script = 'patch_rs_namespace_binding test test; patch_rs_namespace_binding "" ""; patch_rs_namespace_binding x x; '
+        for original in (("team-a", "team-b"), ("", "team-b"), ("", "")):
+            with self.subTest(original=original):
+                hub = self.hub()
+                for key, binding in zip(self.KEYS, original):
+                    hub["analytics"][key + "RightSizingRecommendation"]["namespaceBinding"] = binding
+                self.put("hub.json", hub)
+                self.assertEqual(self.bash(script + "e2e_on_exit").returncode, 0)
+                self.assertEqual(self.get("hub.json")["analytics"], hub["analytics"])
+        # One that was never set goes back to empty, which the operator reads as not set.
+        self.hub()
+        self.out(script + "e2e_on_exit")
+        self.assertEqual({f.get("namespaceBinding") for f in self.get("hub.json")["analytics"].values()}, {"", None})
+        before = self.hub()
+        self.flag("fail_get_mco")
+        self.assertEqual(self.bash("patch_rs_namespace_binding test test").returncode, 1)
+        self.assertEqual(self.get("hub.json"), before)
+
+    def test_a_signal_does_not_stop_the_restore(self):
+        """Neither the one that ends the run nor a second one while the settings go back."""
+        for end, status, second in (("exit 7", 7, "INT"), ("exit 7", 7, "PIPE"),
+                                    ("kill -TERM $$", 143, "TERM"), ("kill -HUP $$", -signal.SIGHUP, "HUP")):
+            with self.subTest(end=end, second=second):
+                before = self.hub()
+                result = self.bash(f"""trap e2e_on_exit EXIT; trap 'exit 143' TERM
+                    patch_rs_all_off; echo {second} > "$FAKE/signal_on_patch_mco"
+                    {end}; echo unreachable""")
+                (self.fake / "signal_on_patch_mco").unlink()
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("Ctrl-C is ignored until this is done", result.stdout)
+                self.assertEqual(self.get("hub.json")["analytics"], before["analytics"])
+                self.assertEqual(self.get("hub.json")["cms"], before["cms"])
+
+    def test_a_dead_output_does_not_stop_the_restore(self):
+        """Ctrl-C also ends the `tee` of `rs-e2e | tee log`, so the restore has no reader."""
+        for redirect in ("", " 2>&1"):
+            with self.subTest(redirect=redirect):
+                before = self.hub()
+                self.bash(f"( trap e2e_on_exit EXIT; patch_rs_all_off; command sleep 1 ){redirect} | true")
+                self.assertEqual(self.get("hub.json")["analytics"], before["analytics"])
+                self.assertEqual(self.get("hub.json")["cms"], before["cms"])
+
+    def test_one_failed_read_does_not_lose_the_settings(self):
+        """A read that fails once during the restore is not "there is no MCO" or "it is deleted".
+        The error is not one that kube_retry repeats, and one feature is on: with two, the
+        wait for the second would cover the first."""
+        script = """flaky_kube() {
+                if [[ "$1" == get && -e "$FAKE/reads" ]]; then
+                    echo x >> "$FAKE/reads"
+                    if [[ $(wc -l < "$FAKE/reads") -eq $FAIL_AT ]]; then
+                        : > "$FAKE/failed"
+                        echo "Error from server (InternalError): synthetic failure" >&2
+                        return 1
+                    fi
+                fi
+                hub_kube "$@"
+            }
+            KUBE_CLI=flaky_kube
+            patch_rs_all_off; : > "$FAKE/reads"; e2e_on_exit; rm "$FAKE/reads" """
+        fail_at, failed = 0, True
+        while failed:   # until the restore has no such read any more
+            fail_at += 1
+            with self.subTest(fail_at=fail_at):
+                before = self.hub(("virtualization",), old_crd=True)
+                (self.fake / "failed").unlink(missing_ok=True)
+                result = self.bash(script + self.SETTLE, OPERATOR_DELAY="7", FAIL_AT=str(fail_at))
+                failed = (self.fake / "failed").exists()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.get("hub.json"), before)
+        self.assertGreater(fail_at, 8)
+
+    def test_what_was_not_put_back_is_printed(self):
+        """The captured settings are the only copy left, and the run must not end as a success."""
+        change = ('patch_rs_all_off; patch_rs_namespace_binding test test; sleep 9; '
+                  'printf %s "$REFUSE" > "$FAKE/$KNOB"; e2e_on_exit')
+        for knob, refuse, status, text in (
+                ("fail_patch_mco", "", 1, "Could not restore the captured right-sizing feature flags"),
+                ("refuse", "namespaceBinding", 1, "Could not restore the captured namespaceBinding"),
+                ("fail_patch_configmap", "", 1, "Could not restore the captured prometheusRuleConfig of rs-pod-config"),
+                ("refuse", "placementConfiguration", 1, "Could not restore the captured placementConfiguration of rs-pod-config"),
+                ("refuse", "recommendationPercentage: 150", 1, "Could not restore the captured prometheusRuleConfig of rs-pod-config"),
+                ("fail_get_configmap_rs-pod-config", "", 1, "rs-pod-config was not recreated"),
+                ("fail_get_--raw", "", 1, "The hub does not answer"),
+                ("gone_mco", "", 0, "There is no MCO CR observability")):   # phase 13 deletes it on purpose
+            with self.subTest(knob=knob, refuse=refuse):
+                hub = self.hub(off=("workload",))
+                hub["analytics"]["namespaceRightSizingRecommendation"]["namespaceBinding"] = "team-a"
+                self.put("hub.json", hub)
+                result = self.bash(change, KNOB=knob, REFUSE=refuse)
+                (self.fake / knob).unlink()
+                log = ANSI.sub("", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, status, log)
+                self.assertEqual("[ERROR]" in log, status == 1, log)
+                self.assertIn("[ERROR] " * status + text, log)
+                self.assertIn("Original flags: namespace=true virtualization=true workload=false pod=true", log)
+                self.assertEqual(log.count("Original flags:"), 1, log)
+                self.assertIn('Original namespaceBinding: namespace="team-a" virtualization=""', log)
+                for cm in ("rs-namespace-config", "rs-virt-config", "rs-pod-config"):
+                    self.assertIn(f"Original {cm} (prometheusRuleConfig, then placementConfiguration):\n"
+                                  "      recommendationPercentage: 150\n      ---\n      spec:\n        numberOfClusters: 2", log)
+                self.assertNotIn("Original rs-workload-config", log)
+
+    def test_the_settings_phase_10p_left(self):
+        """Phase 10p holds its own copy of a ConfigMap. It goes back byte for byte, or it is printed:
+        when the phase runs alone there is no other copy."""
+        blob = "cpuAggregator: [Max OverAll]\n"
+        snapshot = json.dumps({"metadata": {"name": "rs-namespace-config", "uid": "u1"}, "data": {"prometheusRuleConfig": blob}})
+        for knob in ("", "fail_get_--raw", "fail_patch_configmap"):
+            with self.subTest(knob=knob):
+                self.hub()
+                if knob:
+                    self.flag(knob)
+                result = self.bash("E2E_PROFILE_NS_PENDING=true; E2E_PROFILE_NS_SNAPSHOT=$SNAPSHOT; e2e_on_exit", SNAPSHOT=snapshot)
+                log = ANSI.sub("", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 1 if knob else 0, log)
+                self.assertEqual("Original prometheusRuleConfig of rs-namespace-config before phase 10p:\n"
+                                 "      " + blob in log, bool(knob), log)
+                if knob:
+                    (self.fake / knob).unlink()
+                else:
+                    self.assertEqual(self.get("hub.json")["cms"]["rs-namespace-config"],
+                                     dict(self.TUNED, prometheusRuleConfig=blob))
+
+    def test_a_failed_read_is_not_an_absent_object(self):
+        """Absent is what a read that worked says. A type without a CRD has no objects either."""
+        configmap = "configmap rs-pod-config open-cluster-management-observability"
+        policy = "policy rs-prom-rules-policy open-cluster-management-global-set"
+        for what, release, knob, off, status in (
+                ("mco observability", "5.0", "", (), 1), ("mco observability", "5.0", "gone_mco", (), 0),
+                ("mco observability", "5.0", "fail_get_mco", (), 1), ("mco observability", "5.0", "no_crd_mco", (), 0),
+                (configmap, "5.0", "", (), 1), (configmap, "5.0", "", ("pod",), 0),
+                (configmap, "5.0", "fail_get_configmap", ("pod",), 1),
+                (policy, "2.17", "", (), 1), (policy, "5.0", "", (), 0),
+                (policy, "5.0", "fail_get_policy", (), 1), (policy, "5.0", "no_crd_policy", (), 0)):
+            with self.subTest(what=what, release=release, knob=knob, off=off):
+                self.hub(off)
+                if knob:
+                    self.flag(knob)
+                for check in ("not_resource_exists", "assert_not_exists"):
+                    self.assertEqual(self.bash(f"{check} {what}", RS_RELEASE=release).returncode, status, check)
+                if knob:
+                    (self.fake / knob).unlink()
+
+    def test_an_api_server_that_restarts_is_waited_for(self):
+        """It refuses connections at once. A phase that starts then waits for it, and so does the restore at the
+        exit, but not much longer than a minute: a dead hub refuses too, and Ctrl-C is ignored at the exit."""
+        late = """late_kube() {
+                [[ $SECONDS -lt $UP_AT ]] || { hub_kube "$@"; return; }
+                echo "$*" >> "$FAKE/calls"
+                echo "The connection to the server hub:6443 was refused" >&2
+                return 1
+            }
+            KUBE_CLI=late_kube
+            """
+        for up_at, status in (("50", 0), ("999", 1)):
+            with self.subTest(up_at=up_at):
+                self.hub()
+                result = self.bash(late + 'rc=0; ensure_mco_installed || rc=$?; echo "waited $SECONDS"; exit $rc', UP_AT=up_at)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                for text in ("The connection to the server hub:6443 was refused", "The hub does not answer"):
+                    self.assertEqual(text in result.stderr, status == 1, result.stderr)
+                self.assertLess(int(result.stdout.split()[-1]), 120)
+                if status:   # nothing else: on a hub that hangs, one normal read can take longer than all of this
+                    self.assertEqual(set(self.calls()), {"get --raw /version --request-timeout=10s"})
+                before = self.hub()
+                result = self.bash(late + "patch_rs_all_off; sleep 9; UP_AT=$((SECONDS + LATER)); e2e_on_exit",
+                                   UP_AT="0", LATER=up_at)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.get("hub.json") == before, status == 0)
+
+    def test_an_mco_that_becomes_ready_is_waited_for(self):
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+        script = """mco_is_ready() { echo x >> "$FAKE/looks"; [[ $(grep -c x "$FAKE/looks") -ge $LOOKS ]]; }
+            rc=0; $CHECK || rc=$?; exit $rc"""
+        for check in ("ensure_mco_installed", "phase_0"):
+            for looks, status in (("3", 0), ("99", 1)):
+                with self.subTest(check=check, looks=looks):
+                    self.hub()
+                    self.put("looks", "")
+                    result = self.bash(script, CHECK=check, LOOKS=looks, TIMEOUT_MCO_READY="60")
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_an_unreadable_mode_is_not_mco_mode(self):
+        """Else a phase for MCO mode would run in MCOA mode and pass without having tested anything."""
+        for knob, status in (("none", 0), ("drop_get_mco", 0), ("fail_get_mco", 1)):
+            with self.subTest(knob=knob):
+                self.hub(old_crd=True, annotation="true")
+                for flag in ("mcoa", knob):
+                    self.flag(flag)
+                self.put("calls", "")
+                result = self.bash("rc=0; ensure_mode mco || rc=$?; exit $rc", RS_RELEASE="2.17")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual("Could not read the right-sizing mode" in result.stderr, status == 1, result.stderr)
+                self.assertEqual(self.get("hub.json")["annotation"], "" if status == 0 else "true")
+        # What phase 21b does before it reads the mode.
+        ready = """DATA_PLANE=true SKIP_VM=false THANOS_URL=x E2E_CLOCK_OFFSET=0
+            vm_is_running() { :; }; vm_stat_check_reset() { :; }; e2e_sync_clock() { :; }; aligned_now() { echo 60; }
+            thanos_query_range() { echo "[1]"; }; vm_stat_check_prepare() { echo "judged as mode [$1]"; exit; }"""
+        for check in ("phase_1", "verify_adc_state enabled enabled", "phase_21b"):   # fail_get_mco is still set
+            with self.subTest(check=check):
+                out = self.bash(f'{ready}\nCURRENT_MODE=""; rc=0; {check} || rc=$?; echo "rc=$rc|${{PHASE_FAIL_REASON:-}}"',
+                                RS_RELEASE="2.17")
+                self.assertIn("rc=1|", out.stdout)
+                self.assertIn("Could not read the right-sizing mode", out.stdout + out.stderr)
+        (self.fake / "fail_get_mco").unlink()
+        out = self.bash("""e2e_confirm() { :; }; ensure_mode() { :; }; get_current_mode() { return 1; }; rs_defaults_populated() { :; }
+            rc=0; phase_15 || rc=$?; echo "rc=$rc" """, RS_RELEASE="2.17")
+        self.assertIn("Expected MCO mode after reinstall, got: unreadable\n", ANSI.sub("", out.stderr))
+        self.assertEqual(out.stdout.splitlines()[-1], "rc=1")
+
+    def test_a_failed_read_installs_no_second_mco(self):
+        """`setup-observability install` would write the default MCO CR over the one that is there."""
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+        install = ["setup-observability install --force-cleanup-mw"]
+        for check in ("ensure_mco_installed", "phase_0"):
+            for knob, status, installs in (("", 0, []), ("drop_get_mco", 0, []), ("fail_get_mco", 1, []), ("gone_mco", 0, install)):
+                with self.subTest(check=check, knob=knob):
+                    self.hub()
+                    if knob:
+                        self.flag(knob)
+                    result = self.bash(f"rc=0; {check} || rc=$?; exit $rc", TIMEOUT_MCO_READY="20")
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual([c for c in self.calls() if c.startswith("setup-observability")], installs)
+                    (self.fake / (knob or "none")).unlink(missing_ok=True)
+
+    def test_a_failed_installation_is_named(self):
+        """setup-observability itself ends with the words of oc."""
+        self.hub()
+        self.flag("gone_mco")
+        self.flag("fail_install")
+        result = self.bash("rc=0; ensure_mco_installed || rc=$?; exit $rc")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("The MCO installation failed", result.stderr)
+
+    def test_a_removed_placement_is_not_invented(self):
+        """A ConfigMap without placementConfiguration has none after the run."""
+        hub = self.hub(data={"prometheusRuleConfig": "recommendationPercentage: 150"})
+        self.out("patch_rs_all_off; sleep 9; patch_rs_baseline; e2e_on_exit")
+        self.assertEqual(self.get("hub.json")["cms"], hub["cms"])
+
+    def test_the_exit_lifts_the_vendor_override(self):
+        """One that phase 9f still holds when the run ends. When it stays on, the run is not a success."""
+        for sticky in (False, True):
+            with self.subTest(sticky=sticky):
+                self.hub()
+                if sticky:
+                    self.flag("sticky_lift")
+                self.put("mcs.json", {"items": [managedcluster(dict(OCP, **{TRIGGER: "1"}), {OVERRIDE: "AKS"}, name="spoke")]})
+                result = self.bash("E2E_VENDOR_OVERRIDE_CLUSTER=spoke; e2e_on_exit")
+                self.assertEqual(result.returncode, int(sticky), result.stderr)
+                metadata = self.cluster("spoke")["metadata"]
+                self.assertEqual(metadata != managedcluster(OCP, name="spoke")["metadata"], sticky, metadata)
+
+    def test_the_baseline_waits_for_every_feature(self):
+        """MCOA creates four ConfigMaps, the Policy controller of MCO mode two."""
+        script = 'rc=0; CURRENT_MODE=$MODE; ensure_rs_baseline || rc=$?; echo "rc=$rc $PHASE_FAIL_REASON"'
+        self.put("mcs.json", {"items": [managedcluster(OCP, name="spoke")]})
+        self.flag("mcoa")
+        for old_crd, cms in ((False, 4), (True, 2)):
+            for mode in ("mcoa", "mco"):
+                with self.subTest(old_crd=old_crd, mode=mode):
+                    self.hub(self.KEYS, old_crd)
+                    result = self.bash(script, MODE=mode, OPERATOR_DELAY="7", TIMEOUT_E2E_RECONCILE="30")
+                    self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0", result.stderr)
+                    self.assertEqual(len(self.get("hub.json")["cms"]), cms)
+                    # The addons and the rules are checked in MCOA mode only, and there after the ConfigMaps.
+                    for kind in ("managedclusteraddon", "manifestwork"):
+                        self.assertEqual(any(c.startswith("get " + kind) for c in self.calls()), mode == "mcoa", kind)
+        # Rules in a ManifestWork that MCOA is about to replace are not enough.
+        self.hub()
+        self.put("mcas.json", terminating_addons("spoke"))
+        self.out('''sleep() { SECONDS=$((SECONDS + $1)); if (( SECONDS >= 40 )); then echo '{"items": []}' > "$FAKE/mcas.json"; fi; }
+            ''' + script, MODE="mcoa")
+        self.assertEqual(self.get("mcas.json"), terminating_addons())
+        self.hub(self.KEYS)
+        out = self.out(script, MODE="mcoa", OPERATOR_DELAY="99", TIMEOUT_E2E_RECONCILE="30")
+        self.assertEqual(out.splitlines()[-1], "rc=1 rs-namespace-config did not appear within 30s after right-sizing was turned on")
+        for cm in self.CMS:
+            for mode in ("mcoa", "mco"):
+                with self.subTest(missing=cm, mode=mode):
+                    self.hub()
+                    out = self.out(f'capture_rs_originals; : > "$FAKE/fail_get_configmap_{cm}"; ' + script,
+                                   MODE=mode, TIMEOUT_E2E_RECONCILE="30")
+                    (self.fake / f"fail_get_configmap_{cm}").unlink()
+                    waited_for = mode == "mcoa" or cm in self.CMS[:2]
+                    self.assertEqual(out.splitlines()[-1], f"rc=1 {cm} did not appear within 30s after right-sizing "
+                                                           "was turned on" if waited_for else "rc=0")
+        for knob, reason in (("fail_patch_mco", "Could not enable the right-sizing baseline"),
+                             ("fail_get_mco", "Could not enable the right-sizing baseline")):
+            with self.subTest(knob=knob):
+                self.hub(self.KEYS)
+                self.flag(knob)
+                self.assertEqual(self.out(script, MODE="mcoa").splitlines()[-1], "rc=1 " + reason)
+                (self.fake / knob).unlink()
+        # A ConfigMap that appeared only now is captured too, or the run could not put it back.
+        self.hub(self.KEYS)
+        out = self.out('wl_pod_support_state() { : > "$FAKE/fail_get_configmap_rs-pod-config"; return 1; }; ' + script, MODE="mcoa")
+        self.assertEqual(out.splitlines()[-1], "rc=1 Could not read the original right-sizing ConfigMaps")
+
+    def test_a_dead_hub_ends_the_restore_early(self):
+        """The signals are ignored by then, so it must not hang; and it says what is left to do."""
+        self.hub(off=("pod",))
+        out = self.bash("""patch_rs_all_off; : > "$FAKE/fail_get_--raw"; : > "$FAKE/calls"
+            E2E_VENDOR_OVERRIDE_CLUSTER=spoke; e2e_on_exit""")
+        text = ANSI.sub("", out.stdout + out.stderr)
+        self.assertEqual(out.returncode, 1, text)
+        self.assertIn("was NOT restored", text)
+        self.assertIn("Original flags: namespace=true virtualization=true workload=true pod=false", text)
+        self.assertEqual(text.count("Original flags:"), 1, text)
+        self.assertIn("The vendor override is still on ManagedCluster spoke", text)
+        self.assertEqual({" ".join(c.split()[:2]) for c in self.calls()}, {"get --raw", "config use-context"})
+        # A run that changed nothing does not ask the hub at all.
+        self.put("calls", "")
+        self.assertNotIn("Restoring", self.out("e2e_on_exit"))
+        self.assertEqual([" ".join(c.split()[:2]) for c in self.calls()], ["config use-context"])
+
+    def test_rs_features_match(self):
+        """Each feature has its ConfigMap and its rule on every cluster its placement selects, or neither."""
+        every = {"local-cluster": self.RULES, "spoke": self.RULES}
+        no_workload = {name: self.RULES[:2] + self.RULES[3:] for name in every}
+        script = 'rc=0; rs_features_match $W || rc=$?; echo "$RS_FEATURE_MISMATCHES"; exit $rc'
+        for want, off, rules, change, wrong in (
+                ("true true true true", (), every, None, ""),
+                ("true true false true", ("workload",), no_workload, None, ""),
+                ("true true true true", (), dict(every, spoke=self.RULES[:3]), None,
+                 "acm-rs-pod-prometheus-rules is missing on: spoke"),
+                ("true true true true", (), {}, None, "\n".join(
+                    rule + " is missing on: local-cluster, spoke" for rule in self.RULES)),
+                ("true true false true", (), no_workload, None, "ConfigMap rs-workload-config still exists"),
+                ("true true false true", ("workload",), dict(no_workload, spoke=self.RULES), None,
+                 "acm-rs-workload-prometheus-rules is still rendered on: spoke"),
+                ("true true true true", ("pod",), every, None, "ConfigMap rs-pod-config is missing"),
+                # A placement that selects one cluster: the others do not need the rule.
+                ("true true true true", (), dict(every, spoke=self.RULES[:1] + self.RULES[2:]), self.LOCAL_ONLY, ""),
+                ("true true true true", (), {"spoke": self.RULES, "local-cluster": self.RULES[:1] + self.RULES[2:]},
+                 self.LOCAL_ONLY, "acm-rs-virt-prometheus-rules is missing on: local-cluster")):
+            with self.subTest(want=want, off=off, rules=rules, narrowed=bool(change)):
+                hub = self.hub(off, data={"prometheusRuleConfig": "", "placementConfiguration": "spec: {}\n"})
+                if change:
+                    hub["cms"]["rs-virt-config"]["placementConfiguration"] = change
+                    self.put("hub.json", hub)
+                self.fleet(rules)
+                result = self.bash(script, W=want)
+                self.assertEqual(result.stdout.strip(), wrong, result.stderr)
+                self.assertEqual(result.returncode, 1 if wrong else 0)
+        # Without an OpenShift cluster nothing renders the rules, so nothing proves that they are on.
+        self.hub()
+        self.fleet({})
+        self.put("mcs.json", {"items": [managedcluster({"vendor": "AKS"}, name="aks")]})
+        result = self.bash(script, W="true true true true")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.strip().splitlines(), [r + ": no cluster is expected to render it" for r in self.RULES])
+        # A failed read is never "the features are off".
+        self.hub(off=self.KEYS)
+        self.fleet({})
+        self.assertEqual(self.bash(script, W="false false false false").returncode, 0)
+        for read, text in (("fail_get_configmap", "Could not list the ConfigMaps"),
+                           ("fail_get_managedcluster", "Could not read the ManagedClusters"),
+                           ("fail_mw_list_spoke", "Could not read the ManagedClusters")):
+            with self.subTest(read=read):
+                self.flag(read)
+                result = self.bash(script, W="false false false false")
+                (self.fake / read).unlink()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(text, result.stdout)
+
+    def test_a_failed_adc_read_is_not_a_missing_adc(self):
+        """MCO deletes the ADC when every feature is off; a read that failed says nothing about it."""
+        off = "disabled disabled disabled disabled"
+        on = "enabled enabled enabled enabled"
+        self.hub()
+        script = 'CURRENT_MODE=mcoa; rc=0; %s || rc=$?; exit $rc'
+        for check, rc, text in (("verify_adc_state " + off, 0, "RS features disabled"),
+                                ("verify_adc_state " + on, 1, "ADC not found (expected in MCOA mode)"),
+                                ("verify_adc_delegation true", 0, "delegation check skipped")):
+            with self.subTest(check=check, adc="absent"):
+                result = self.bash(script % check)
+                self.assertEqual(result.returncode, rc, result.stderr)
+                self.assertIn(text, result.stdout + result.stderr)
+        self.flag("fail_get_addondeploymentconfig")
+        for check in ("verify_adc_state " + off, "verify_adc_state " + on, "verify_adc_delegation true"):
+            with self.subTest(check=check, adc="unreadable"):
+                result = self.bash(script % check)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Could not read the ADC", result.stdout + result.stderr)
+        (self.fake / "fail_get_addondeploymentconfig").unlink()
+        self.put("adc.json", adc(platformNamespaceRightSizing="enabled", platformVirtualizationRightSizing="enabled",
+                                 platformWorkloadRightSizing="enabled", platformPodRightSizing="disabled",
+                                 rightSizingDelegated="true"))
+        for check, rc in (("verify_adc_state enabled enabled enabled disabled", 0), ("verify_adc_state " + on, 1),
+                          ("verify_adc_state enabled enabled disabled disabled", 1),
+                          ("verify_adc_state " + off, 3), ("verify_adc_state enabled enabled", 0),
+                          ("verify_adc_delegation true", 0), ("verify_adc_delegation false", 1)):
+            with self.subTest(check=check, adc="present"):
+                self.assertEqual(self.bash(script % check).returncode, rc)
+
+    def test_the_namespace_spoke_is_found_by_its_context(self):
+        """A ManagedCluster with the name of the context, else the one of the default context."""
+        self.hub()
+        self.put("mcs.json", {"items": [managedcluster(name=n) for n in ("local-cluster", "team-a", "namespace-spoke")]})
+        for context, name in (("namespace-spoke", "namespace-spoke"), ("my-kube-context", "namespace-spoke"),
+                              ("team-a", "team-a")):
+            with self.subTest(context=context):
+                self.assertEqual(self.out("namespace_spoke_cluster_name", NAMESPACE_SPOKE_CONTEXT=context), name)
+        self.put("mcs.json", {"items": [managedcluster(name=n) for n in ("local-cluster", "team-b")]})
+        self.assertEqual(self.bash("namespace_spoke_cluster_name", NAMESPACE_SPOKE_CONTEXT="team-a").returncode, 1)
+        self.flag("fail_get_managedcluster")
+        self.assertEqual(self.bash("namespace_spoke_cluster_name", NAMESPACE_SPOKE_CONTEXT="team-b").returncode, 1)
+
+    def test_the_ideal_range_check_follows_the_configured_percentage(self):
+        """MCOA takes 0 and a missing recommendationPercentage as 110."""
+        stubs = """RS_NS_IDEAL_NS=ideal
+            thanos_query_metric() { echo "$REQUEST"; }
+            thanos_query_promql() { echo "$1" >> "$FAKE/queries"; echo "$RATIO"; }
+            """
+        check = stubs + "check_ideal_range_recommendation pod rs-pod-config spoke"
+        for config, ratio, request, errors in (
+                ("recommendationPercentage: 110\n", "1.1", "0.05", 0),
+                ("recommendationPercentage: 130\n", "1.3000000000000003", "0.05", 0),
+                ("recommendationPercentage: 130\n", "1.1", "0.05", 1),
+                ("recommendationPercentage: 0\n", "1.1", "0.05", 0),
+                ("recommendationPercentage: 0\n", "0", "0.05", 1),
+                ("evaluationInterval: 5m\n", "1.1", "0.05", 0),
+                ("recommendationPercentage: 110\n", "", "0.05", 1),
+                ("recommendationPercentage: 110\n", "NaN", "0.05", 1),
+                ("recommendationPercentage: 110\n", "1.1", "0.5", 1),
+                ("recommendationPercentage: 110\n", "", "", 2)):
+            with self.subTest(config=config, ratio=ratio, request=request):
+                self.hub(data={"prometheusRuleConfig": config})
+                result = self.bash(check, RATIO=ratio, REQUEST=request)
+                self.assertEqual(result.returncode, errors, result.stdout + result.stderr)
+        # Both sides of the ratio come from one query, so they are from the same moment.
+        queries = (self.fake / "queries").read_text().splitlines()
+        self.assertEqual(len(queries), 10)
+        self.assertRegex(queries[0], r"acm_rs:pod:cpu_recommendation\{.*\) / last_over_time\(acm_rs:pod:cpu_usage\{")
+        self.flag("fail_get_configmap")
+        result = self.bash(check, RATIO="1.1", REQUEST="0.05")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not read recommendationPercentage", result.stdout + result.stderr)
+
+
+class FeaturePhaseTests(FeatureHarness):
+    """Whole phases against the simulated MCO and MCOA, then the exit restore."""
+
+    extra = FEATURE_HUB + """
+RS_NS_DASHBOARD=ns; RS_VM_DASHBOARDS=(vm)
+ensure_mco_installed() { return 0; }
+e2e_confirm() { return 0; }
+cleanup_stuck_mcoa_mw() { return 0; }
+verify_perses_flags() { return 0; }
+perses_dashboard_exists() { return 1; }
+verify_no_perses_dashboards() { return 0; }
+verify_spec_hashes_populated() { return 0; }
+get_all_spec_hashes() { hub_kube get mco observability >/dev/null; jq -c '.cms | keys' "$FAKE/hub.json"; }
+rs_have_yq() { return 0; }
+rs_rule_config_set() { echo "$2: $3"; }
+"""
+
+    def phase(self, name, off=(), old_crd=False, items=None, knob="", refuse="", first=":", data=None, annotation="", **env):
+        """Run one phase, after the commands in first, on an operator that takes 7 s. Returns its status,
+        its reason and the ConfigMaps it left; then the exit restore must bring back the whole hub."""
+        before = self.hub(off, old_crd, data, annotation)
+        self.flag("mcoa")
+        items = items or [managedcluster(HUB, name="the-hub"), managedcluster({"vendor": "AKS"}, name="aks"),
+                          managedcluster(OCP, name="spoke"), managedcluster(OCP, name="spoke-2")]
+        self.put("mcs.json", {"items": items})
+        if knob:
+            self.flag(knob)
+        if refuse:
+            self.put("refuse", refuse)
+        result = self.bash(f"""trap e2e_on_exit EXIT
+            set +e; {first}; {name}; rc=$?; set -e
+            jq -c .cms "$FAKE/hub.json" > "$FAKE/left.json"; rm -f "${{FAKE:?}}"/fail_* "${{FAKE:?}}/refuse"
+            echo "RC=$rc|$PHASE_FAIL_REASON|$PHASE_SKIP_REASON" > "$FAKE/result"
+            """, OPERATOR_DELAY="7", TIMEOUT_E2E_RECONCILE="30", TIMEOUT_ROLLOUT="5", **env)
+        self.log = ANSI.sub("", result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, self.log)
+        self.out("SECONDS=999; hub_kube get mco observability")
+        after = self.get("hub.json")
+        for feature in after["analytics"].values():
+            if not feature.get("namespaceBinding"):   # empty means not set
+                feature.pop("namespaceBinding", None)
+        after["annotation"] = annotation   # the mode stays as the phase left it
+        if "testKey" in refuse:   # phase 7 could not remove it; MCOA ignores it
+            self.assertEqual(after["cms"]["rs-namespace-config"].pop("testKey"), "testValue")
+        self.assertEqual(after, before)
+        self.assertEqual(self.get("mcs.json")["items"], items)
+        return (self.fake / "result").read_text().strip(), self.get("left.json")
+
+    def test_a_feature_that_was_off_does_not_fail_a_phase(self):
+        """Each phase turns on what it needs and waits for it, and the run turns it off again."""
+        for name, off, old_crd in (("phase_0a", ("virtualization",), True), ("phase_1", self.KEYS, False),
+                                   ("phase_6", self.KEYS, False), ("phase_7", self.KEYS, True),
+                                   ("phase_8", self.KEYS, False), ("phase_9a", self.KEYS, False),
+                                   ("phase_9b", self.KEYS, False), ("phase_9d", self.KEYS, False),
+                                   ("phase_9e", self.KEYS, True), ("phase_10a", self.KEYS, False)):
+            with self.subTest(phase=name, off=off, old_crd=old_crd):
+                self.assertEqual(self.phase(name, off, old_crd)[0], "RC=0||", self.log)
+        self.assertEqual(self.phase("phase_1", first="FORCE_MODE=mco")[0], "RC=0||", self.log)   # 5.x stays in MCOA mode
+
+    def test_the_phases_of_217_pass(self):
+        """In MCO mode, and after a switch from the other mode. Phases 11, 12 and 16 expect the features to be on."""
+        for name, off, annotation, first in (
+                ("phase_1", self.KEYS, "", ":"), ("phase_1", self.KEYS, "", "FORCE_MODE=mcoa"),
+                ("phase_2a", self.KEYS, "", ":"), ("phase_2a", self.KEYS, "true", ":"), ("phase_2e", self.KEYS, "", ":"),
+                ("phase_5", self.KEYS, "", ":"), ("phase_6", self.KEYS, "", ":"), ("phase_7", self.KEYS, "", ":"),
+                ("phase_11", (), "", ":"), ("phase_11", (), "true", ":"), ("phase_12", (), "", ":"), ("phase_16", (), "", ":")):
+            with self.subTest(phase=name, annotation=annotation, first=first):
+                result, _ = self.phase(name, off, True, annotation=annotation, first=first, RS_RELEASE="2.17")
+                self.assertEqual(result, "RC=0||", self.log)
+
+    def test_a_phase_leaves_the_configmaps_as_they_were(self):
+        """Not only the exit restore: the next phase starts from the original settings."""
+        for name, old_crd in (("phase_7", True), ("phase_9e", True), ("phase_10a", False)):
+            with self.subTest(phase=name):
+                result, left = self.phase(name, old_crd=old_crd)
+                self.assertEqual(result, "RC=0||", self.log)
+                self.assertEqual(left, {cm: self.TUNED for cm in (self.CMS[:2] if old_crd else self.CMS)})
+
+    def test_a_refused_change_fails_the_phase(self):
+        """A phase that could not change the hub must not judge what the change did."""
+        baseline = "Could not enable the right-sizing baseline"
+        # The one read of phase 8 that only it makes.
+        unreadable = 'ensure_rs_baseline() { patch_rs_baseline; : > "$FAKE/fail_get_configmap_rs-namespace-config"; }'
+        for name, how, reason in (
+                ("phase_1", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_6", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_7", {"knob": "fail_patch_configmap"}, "Could not update rs-namespace-config"),
+                ("phase_7", {"refuse": '"testKey": null'}, "Could not remove testKey from rs-namespace-config"),
+                ("phase_8", {"first": unreadable}, "Could not read the placementConfiguration of rs-namespace-config"),
+                ("phase_8", {"knob": "fail_patch_configmap"}, "Could not apply the placement filter to rs-namespace-config"),
+                ("phase_8", {"refuse": "numberOfClusters"}, "2 assertion(s) failed"),   # to put the original back
+                ("phase_8", {"knob": "fail_label_managedcluster"}, "Could not label ManagedCluster spoke"),
+                ("phase_8", {"knob": "fail_get_managedcluster"}, "Could not list the ManagedClusters"),
+                ("phase_9a", {"knob": "fail_patch_mco"}, "Could not disable namespace right-sizing"),
+                ("phase_9d", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_9e", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_9e", {"refuse": "namespaceBinding"}, "Could not change namespaceBinding"),
+                ("phase_9e", {"refuse": 'namespaceBinding": ""'}, "1 assertion(s) failed during MCOA namespaceBinding change"),
+                ("phase_10a", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_10a", {"refuse": "recommendationPercentage: 120"}, "Could not update rs-namespace-config")):
+            with self.subTest(phase=name, how=how):
+                self.assertEqual(self.phase(name, **how)[0], f"RC=1|{reason}|", self.log)
+                self.assert_no_test_namespace_left()
+
+    def test_a_refused_restore_is_named(self):
+        """The reason of the phase only counts it. An [ERROR] line says what was not put back."""
+        configmap = "Could not restore the captured {} of rs-{}-config\n"
+        for name, how, reason, texts in (
+                ("phase_8", {"refuse": "numberOfClusters"}, "2 assertion(s) failed",
+                 [configmap.format("placementConfiguration", "namespace")]),
+                ("phase_8", {"data": {"prometheusRuleConfig": "x: 1"}, "refuse": '"placementConfiguration": null'}, "2 assertion(s) failed",
+                 [configmap.format("placementConfiguration", "namespace")]),
+                ("phase_10a", {"refuse": "recommendationPercentage: 150"}, "3 assertion(s) failed for the ConfigMap change in MCOA mode",
+                 [configmap.format("prometheusRuleConfig", cm) for cm in ("namespace", "workload", "pod")]),
+                ("phase_10a", {"off": ("workload",), "refuse": r'"workloadRightSizingRecommendation":\{"enabled":false'},
+                 "1 assertion(s) failed for the ConfigMap change in MCOA mode",
+                 ["  Could not restore the captured workload and pod feature flags\n"])):
+            with self.subTest(phase=name, how=how):
+                self.assertEqual(self.phase(name, **how)[0], f"RC=1|{reason}|", self.log)
+                for text in texts:
+                    self.assertEqual(self.log.count("[ERROR] " + text), 1, self.log)
+
+    def assert_no_test_namespace_left(self):
+        created = [c.split()[2] for c in self.calls() if c.startswith("create namespace")]
+        deleted = [c.split()[2] for c in self.calls() if c.startswith("delete namespace")]
+        self.assertEqual(created, deleted)
+
+    def test_a_refused_change_fails_a_phase_of_217(self):
+        to_mco, to_mcoa = "Failed to switch to MCO mode", "Failed to switch to MCOA mode"
+        for name, annotation, refuse, reason in (
+                ("FORCE_MODE=mcoa; phase_1", "", "capable=true", "Failed to switch to mcoa mode"),
+                ("phase_2a", "true", "capable-", to_mco), ("phase_2e", "", "namespaceBinding", "Could not change namespaceBinding"),
+                ("phase_2e", "", 'namespaceBinding": ""', "7 assertion(s) failed during namespaceBinding change"),
+                ("phase_5", "", "capable=true", to_mcoa), ("phase_6", "", "capable=true", to_mcoa),
+                ("phase_11", "true", "capable-", to_mco), ("phase_12", "", "capable=v99", "Could not set the annotation to v99"),
+                ("phase_12", "", "capable-", to_mco), ("phase_16", "", "capable=true", to_mcoa),
+                ("phase_16", "", "capable-", to_mco)):
+            with self.subTest(phase=name, refuse=refuse):
+                result, _ = self.phase(name, old_crd=True, annotation=annotation, refuse=refuse, RS_RELEASE="2.17")
+                self.assertEqual(result, f"RC=1|{reason}|", self.log)
+                self.assert_no_test_namespace_left()
+
+    def test_phase_8_labels_an_openshift_spoke_only(self):
+        """The hub is the cluster labelled local-cluster=true, whatever its name is. The
+        original placement is back when the phase ends."""
+        result, left = self.phase("phase_8")
+        self.assertEqual(result, "RC=0||", self.log)
+        self.assertEqual(left, {cm: self.TUNED for cm in self.CMS})
+        self.assertIn("Namespace filter: only spoke (was: the-hub spoke spoke-2)", self.log)
+        self.assertEqual({c.split()[2] for c in self.calls() if c.startswith("label")}, {"spoke"})
+        result, _ = self.phase("phase_8", items=[managedcluster(HUB, name="the-hub"), managedcluster({"vendor": "AKS"}, name="aks")])
+        self.assertEqual(result, "RC=2||No OpenShift spoke available")
+        self.assertFalse([c for c in self.calls() if c.split()[0] in ("label", "patch")])
+
+    def test_phase_8_puts_back_the_placement_it_found(self):
+        """After an earlier phase turned the feature off and on that is the default, not the original of the run."""
+        result, left = self.phase("phase_8", first="patch_rs_all_off; sleep 9; patch_rs_baseline; sleep 9",
+                                  data=dict(self.TUNED, placementConfiguration=self.LOCAL_ONLY))
+        self.assertEqual(result, "RC=0||", self.log)
+        self.assertIn("Original placement restored: the-hub spoke spoke-2", self.log)
+        self.assertEqual(left["rs-namespace-config"]["placementConfiguration"], "spec: {}\n")
+
+    def test_phase_3_says_when_it_checked_no_spoke(self):
+        """No context is named like a managed cluster. In bash 3.2 an empty array is unbound."""
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+        for context, text, note in (
+                ("spoke", "Spoke spoke: 1 RS PrometheusRule(s)", ""),
+                ("a", "No reachable spoke context is named like a ManagedCluster",
+                 "spoke PrometheusRules not checked (no reachable context named like a ManagedCluster)")):
+            with self.subTest(context=context):
+                self.hub(old_crd=True)
+                out = self.out('rc=0; phase_3 || rc=$?; echo "rc=$rc|$PHASE_FAIL_REASON|$PHASE_PASS_NOTE"',
+                               RS_RELEASE="2.17", NAMESPACE_SPOKE_CONTEXT=context, VM_SPOKE_CONTEXT="b")
+                self.assertIn(text, out)
+                self.assertEqual(out.splitlines()[-1], "rc=0||" + note)
+
+    def uninstall(self, phases, *knobs, off=()):
+        """Run phases 13 and 14 on ACM 2.17, then the exit. Returns its status, its output and what was
+        run of setup-observability."""
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+        self.hub(off, old_crd=True)
+        for knob in ("mcoa", *knobs):
+            self.flag(knob)
+        result = self.bash("""trap e2e_on_exit EXIT
+            for p in $PHASES; do rc=0; "phase_$p" || rc=$?; echo "phase $p: rc=$rc $PHASE_FAIL_REASON"; done""",
+                           PHASES=phases, RS_RELEASE="2.17", OPERATOR_DELAY="7", TIMEOUT_E2E_RECONCILE="30",
+                           TIMEOUT_RS_CLEANUP="10")
+        for knob in ("gone_mco", *knobs):
+            (self.fake / knob).unlink(missing_ok=True)
+        ran = [c.split()[1] for c in self.calls() if c.startswith("setup-observability")]
+        return result.returncode, ANSI.sub("", result.stdout + result.stderr), ran
+
+    def test_phases_13_and_14_print_the_settings_they_delete(self):
+        """The flags and the ConfigMaps go with the MCO CR. The new CR that phase 14 installs has the defaults."""
+        for phases, knob, runs in (("13", "none", ["uninstall"]), ("14", "none", ["uninstall", "install", "uninstall"]),
+                                   ("13 14", "none", ["uninstall", "install", "uninstall"]),
+                                   ("14", "drop_get_mco", ["uninstall", "install", "uninstall"])):
+            with self.subTest(phases=phases, knob=knob):
+                status, log, ran = self.uninstall(phases, knob, off=("virtualization",))
+                self.assertEqual((status, ran), (0, runs), log)
+                for phase in phases.split():
+                    self.assertIn(f"phase {phase}: rc=0 \n", log)
+                self.assertIn("There is no MCO CR observability", log)
+                self.assertIn("Original flags: namespace=true virtualization=false", log)
+                self.assertNotIn("Original rs-virt-config", log)   # the first CR had none
+                self.assertIn("Original rs-namespace-config (prometheusRuleConfig, then placementConfiguration):\n"
+                              "      recommendationPercentage: 150\n      ---\n      spec:\n        numberOfClusters: 2", log)
+
+    def test_phases_13_and_14_delete_nothing_they_could_not_read(self):
+        for phase in ("13", "14"):
+            with self.subTest(phase=phase):
+                _, log, ran = self.uninstall(phase, "fail_get_configmap")
+                self.assertIn(f"phase {phase}: rc=1 Could not read the original right-sizing settings\n", log)
+                self.assertEqual(ran, [])
+
+    def test_phase_14_does_not_take_a_failed_read_for_a_removed_addon(self):
+        for knob, count, text in (   # the unreadable list also fails both rule counts
+                ("fail_get_managedcluster", 3, "Could not list the ManagedClusters — their MCAs were not checked"),
+                ("fail_get_managedclusteraddon", 2, "still exists in spoke, or it could not be read"),
+                ("none", 1, "still exists in spoke, or it could not be read")):
+            with self.subTest(knob=knob):
+                if knob == "none":   # nothing fails, but the addon stays
+                    self.put("mca_spoke.json", addon())
+                _, log, _ = self.uninstall("14", knob)
+                self.assertIn(text, log)
+                self.assertIn(f"phase 14: rc=1 {count} assertion(s) failed before or after the MCOA uninstall\n", log)
+
+    def test_the_reason_blames_no_single_check(self):
+        """Several checks count into it, or a failed read, and the [ERROR] lines above it name what failed."""
+        for name, first, reason in (
+                ("phase_4", "restore_rs_rule_config() { return 1; }",
+                 "2 assertion(s) failed for the ConfigMap change in MCO mode"),
+                ("phase_10a", "restore_rs_rule_config() { return 1; }",
+                 "1 assertion(s) failed for the ConfigMap change in MCOA mode"),
+                ("phase_7", ': > "$FAKE/fail_get_policy"',
+                 "Policy already exists, or could not be read — test precondition not met"),
+                ("phase_7", 'patch_rs_config_data() { : > "$FAKE/fail_get_policy"; }',
+                 "A Policy or PlacementBinding exists after the ConfigMap change, or could not be read"),
+                ("phase_13", "verify_all_rs_resources_deleted() { return 1; }",
+                 "Right-sizing resources remain after the uninstall, or could not be read"),
+                ("phase_11", ': > "$FAKE/fail_get_policy"', "2 assertion(s) failed after the MCOA->MCO switch"),
+                ("phase_16", ': > "$FAKE/fail_get_policy"', "3 assertion(s) failed during the switch to MCOA mode and back"),
+                ("phase_4a", "verify_adc_delegation() { return 1; }",
+                 "1 assertion(s) failed in MCO mode with incident detection on")):
+            with self.subTest(phase=name):
+                self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+                self.hub(old_crd=True)
+                self.flag("mcoa")
+                out = self.out(f'{first}; rc=0; {name} || rc=$?; echo "rc=$rc|$PHASE_FAIL_REASON"', RS_RELEASE="2.17")
+                self.assertEqual(out.splitlines()[-1], "rc=1|" + reason, out)
+                for flag in ("fail_get_policy", "gone_mco"):   # phase 13 deletes the MCO CR
+                    (self.fake / flag).unlink(missing_ok=True)
+
+    def test_phase_10c_expects_the_interval_the_configmap_had(self):
+        """After an earlier phase turned the feature off and on, that is the default and not the original of
+        the run. MCOA is not simulated here: each wait passes, and is logged with the value it waited for."""
+        stubs = """
+            rs_eval_interval_gate() { return 0; }
+            mcoa_log_contains() { return 0; }
+            mcoa_manifestwork_rule_has_intervals() { return 0; }
+            wait_rs_config_value() { echo "wait for $*" >> "$FAKE/calls"; }
+            rs_rule_config_get() { sed -n "s/^$2: //p" <<< "$1"; }
+            rs_rule_config_unset() { grep -v "^$2: " <<< "$1" || true; }
+            rs_rule_config_set() { rs_rule_config_unset "$1" "$2"; echo "$2: $3"; }
+        """
+        data = dict(self.TUNED, prometheusRuleConfig="recommendationPercentage: 150\nevaluationInterval: 15m\n")
+        for first, interval in ((":", "15m"), ("patch_rs_all_off; sleep 9; patch_rs_baseline; sleep 9", "5m")):
+            with self.subTest(first=first):
+                result, _ = self.phase("phase_10c", first=stubs + first, data=data)
+                self.assertEqual(result, "RC=0||", self.log)
+                self.assertIn(f"wait for rs-virt-config evaluationInterval {interval}", self.calls())
+
+    def test_phase_4a_puts_incident_detection_back(self):
+        """Also when the run stops inside the phase, here in its one sleep of 30 s."""
+        script = """sleep() { SECONDS=$((SECONDS + ${1%.*})); [[ "$1" != "$STOP_AT" ]] || kill -TERM $$; }
+            ensure_mode() { [[ ! -e "$FAKE/later" ]] || mv "$FAKE/later" "$FAKE/fail_get_mco"; }   # it could still read the CR
+            trap e2e_on_exit EXIT; trap 'exit 143' TERM
+            rc=0; phase_4a || rc=$?; echo "RC=$rc|$PHASE_FAIL_REASON"; exit "$rc" """
+        self.flag("mcoa")
+        self.put("mcs.json", {"items": [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]})
+        for before, stop_at, knob, refuse, status, text, after in (
+                (None, "", "none", "", 0, "RC=0|\n", False), (True, "", "none", "", 0, "RC=0|\n", True),
+                (False, "30", "none", "", 143, "Restoring the original right-sizing state", False),
+                (False, "", "later", "", 1, "RC=1|Could not read the original incidentDetection setting\n", False),
+                (False, "", "refuse", r'"incidentDetection":\{"enabled":true', 1, "RC=1|Could not turn incident detection on\n", False),
+                (False, "", "refuse", r'"incidentDetection":\{"enabled":false', 1,
+                 "RC=1|Could not set incidentDetection back to false\n", True)):
+            with self.subTest(before=before, stop_at=stop_at, knob=knob, refuse=refuse):
+                hub = self.hub(old_crd=True)
+                if before is not None:
+                    hub["analytics"]["incidentDetection"] = {"enabled": before}
+                    self.put("hub.json", hub)
+                self.put(knob, refuse)
+                result = self.bash(script, RS_RELEASE="2.17", STOP_AT=stop_at)
+                for flag in (knob, "fail_get_mco"):
+                    (self.fake / flag).unlink(missing_ok=True)
+                log = ANSI.sub("", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, status, log)
+                self.assertIn(text, log)
+                self.assertEqual(self.get("hub.json")["analytics"]["incidentDetection"], {"enabled": after})
+                # Refused again at the exit: then the original value is printed.
+                for line in ("[ERROR] Could not set incidentDetection back to false\n", "Original incidentDetection: false\n"):
+                    self.assertEqual(line in log, after is True and before is False, log)
 
 
 class RunPhaseTests(Harness):
@@ -1127,6 +2256,22 @@ class PhaseTests(Harness):
         self.assertNotIn("metrics collection is", log)
         self.assertEqual((self.note, self.stop), ("", ""))
         self.assert_spoke_clean()
+
+    def test_waits_for_an_addon_that_an_earlier_phase_had_removed(self):
+        """MCOA replaces it up to a minute after the flags are back. The override must not come before that."""
+        self.put("mcas.json", terminating_addons("spoke"))
+        self.script = """sleep() {
+                SECONDS=$((SECONDS + ${1%.*}))
+                if (( SECONDS >= 40 )) && [[ -e "$FAKE/mcas.json" ]]; then
+                    rm -f "${FAKE:?}/mcas.json"
+                    echo "addon replaced" >> "$FAKE/calls"
+                fi
+            }
+            """ + PhaseTests.script
+        rc, _, fail, log = self.run_phase(TIMEOUT_MCA_STABLE="5")
+        self.assertEqual(rc, "RC=0", fail + "\n" + log)
+        order = [c for c in self.calls() if c.startswith(("patch", "addon replaced"))]
+        self.assertEqual(order[:2], ["patch_rs_features true true", "addon replaced"], order)
 
     def test_a_build_without_the_rendering_fix_fails(self):
         self.nonocp = render(openshift=False, unfixed=True)

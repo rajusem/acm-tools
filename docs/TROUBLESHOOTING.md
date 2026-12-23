@@ -33,7 +33,7 @@ MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in
 
 **Symptom**: `rs-status` shows ManifestWork PrometheusRules: 0 even though MCOA mode is active and ADC has RS "enabled".
 
-**Root cause**: The `rs-namespace-config` / `rs-virt-config` ConfigMaps may have restrictive `placementConfiguration` predicates that don't match any clusters, or MCOA may not have reconciled after an ADC change.
+**Root cause**: The `rs-namespace-config`, `rs-virt-config`, `rs-workload-config` or `rs-pod-config` ConfigMap may have a restrictive `placementConfiguration` that doesn't match any clusters, or MCOA may not have reconciled after an ADC change.
 
 **Diagnosis**:
 ```bash
@@ -65,7 +65,8 @@ kubectl rollout restart deployment/multicluster-observability-addon-manager \
 **Diagnosis**:
 
 ```bash
-oc get configmap rs-namespace-config rs-virt-config \
+# rs-workload-config and rs-pod-config exist from ACM 5.1
+oc get configmap rs-namespace-config rs-virt-config rs-workload-config rs-pod-config \
   -n open-cluster-management-observability -o yaml
 oc logs deploy/multicluster-observability-addon-manager \
   -n open-cluster-management-observability --tail=500 | \

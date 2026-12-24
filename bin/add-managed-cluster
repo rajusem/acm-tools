@@ -556,6 +556,9 @@ EOF
     print_separator
 }
 
+# Print every ManagedCluster of the hub and the imports that are still pending.
+# Returns: 0 printed, also when there is none; 1 the ManagedClusters could not be read.
+# Exits 1 when the hub has no ManagedCluster CRD (check_acm_installed).
 do_status() {
     log_step "Managed Clusters"
     echo ""
@@ -563,7 +566,7 @@ do_status() {
     check_acm_installed
 
     local mc_output
-    mc_output=$($KUBE_CLI get managedcluster --no-headers 2>/dev/null || echo "")
+    mc_output=$(managed_cluster_rows) || return 1
 
     if [[ -z "$mc_output" ]]; then
         log_info "No managed clusters found"
@@ -571,29 +574,23 @@ do_status() {
     fi
 
     # Header
-    printf "  ${BOLD}%-30s %-12s %-12s %-10s %s${NC}\n" "NAME" "HUB-ACCEPT" "AVAILABLE" "JOINED" "AGE"
+    printf "  ${BOLD}%-30s %-12s %-12s %-10s %s${NC}\n" "NAME" "HUB-ACCEPT" "AVAILABLE" "JOINED" "CREATED"
     echo "  $(printf '%.0s-' {1..80})"
 
-    while IFS= read -r line; do
-        local name hub_accepted avail joined age
-        name=$(echo "$line" | awk '{print $1}')
-        hub_accepted=$(echo "$line" | awk '{print $2}')
-        avail=$(echo "$line" | awk '{print $4}')
-        joined=$(echo "$line" | awk '{print $5}')
-        age=$(echo "$line" | awk '{print $6}')
-
+    local name hub_accepted avail joined created
+    while read -r name hub_accepted avail joined created; do
         local color="$RED"
         [[ "$avail" == "True" ]] && color="$GREEN"
         [[ "$avail" == "Unknown" ]] && color="$YELLOW"
 
         printf "  ${color}%-30s %-12s %-12s %-10s %s${NC}\n" \
-            "$name" "$hub_accepted" "$avail" "$joined" "$age"
+            "$name" "$hub_accepted" "$avail" "$joined" "$created"
     done <<< "$mc_output"
 
     # Summary
     local total_count avail_count
     total_count=$(echo "$mc_output" | wc -l | tr -d ' ')
-    avail_count=$(echo "$mc_output" | awk '$4=="True"' | wc -l | tr -d ' ')
+    avail_count=$(echo "$mc_output" | awk '$3=="True"' | wc -l | tr -d ' ')
     echo ""
     log_info "Total: $total_count cluster(s), $avail_count available"
 

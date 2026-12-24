@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
 from percentile_profiles_oc import DEFAULTS, MEMORY, fixture_state, fixture_works  # noqa: E402
 
+USER_CONFIG = {"current-context": "original-context", "contexts": ["original-context", "hub", "my hub", "spoke"]}
+
 
 class ProfileTests(unittest.TestCase):
     """Exercise parsing, rendering, placement, diagnostic and mutation failure paths."""
@@ -32,9 +34,13 @@ class ProfileTests(unittest.TestCase):
         fixture = ROOT / "tests" / "fixtures" / "percentile_profiles_oc.py"
         client.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(str(fixture)) + ' "$@"\n')
         client.chmod(0o755)
+        self.kubeconfig = self.path / ".kube/config"
+        self.kubeconfig.parent.mkdir()
+        self.kubeconfig.write_text(json.dumps(USER_CONFIG))
+        (self.path / "tmp").mkdir()
         self.env = dict(os.environ, PATH=str(self.path) + os.pathsep + os.environ["PATH"],
                         PROFILE_TEST_STATE=str(self.state_path), CONTAINER_ENGINE="true",
-                        KUBECONFIG=os.devnull, TIMEOUT_RS_PROFILE_PROPAGATION="1",
+                        KUBECONFIG=str(self.kubeconfig), TMPDIR=str(self.path / "tmp"), TIMEOUT_RS_PROFILE_PROPAGATION="1",
                         RS_PROFILE_CPU_TEST='["P90","P95"]', RS_PROFILE_MEMORY_TEST='["Max OverAll","P99"]',
                         HUB_CONTEXT="hub", RS_RELEASE="5.0")
 
@@ -42,6 +48,11 @@ class ProfileTests(unittest.TestCase):
         """Run real Bash helpers with strict mode and synthetic external inputs."""
         return subprocess.run(["/bin/bash", "-c", 'set -euo pipefail\nsource "$1/lib/common.sh"\nshift\n' + script,
                                "profile-test", str(ROOT), *args], env=self.env, text=True, capture_output=True)
+
+    def assert_own_context(self, users="original-context"):
+        """The run left the user's kubeconfig alone, and removed its own."""
+        self.assertEqual(json.loads(self.kubeconfig.read_text()), dict(USER_CONFIG, **{"current-context": users}))
+        self.assertEqual(list((self.path / "tmp").glob("rs-e2e-context.*")), [])
 
     def functions(self, path, names):
         """Extract selected real function definitions without script entry points."""
@@ -134,12 +145,10 @@ class ProfileTests(unittest.TestCase):
         source = (ROOT / "bin/rs-e2e").read_text()
         # The assignment may start with a double-quoted variable reference
         # ("$MCOA_VENDOR_JQ") before the single-quoted body, or with the body
-        # alone; the regex accepts both. MCOA_VENDOR_JQ is the only fragment
-        # used today, so its assignment is always defined first; a new
-        # fragment would need adding here too.
-        vendor_jq = re.search(r"^MCOA_VENDOR_JQ='.*?^'\n", source, re.M | re.S).group()
+        # alone; the regex accepts both. MCOA_VENDOR_JQ itself comes from
+        # lib/common.sh, which self.bash sources first.
         assignment = re.search(r'^MCOA_RS_TARGETS_JQ=(?:"\$\w+")?\'.*?^\'\n', source, re.M | re.S).group()
-        script = (vendor_jq + assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +
+        script = (assignment + self.functions("bin/rs-e2e", ["e2e_profile_targets"]) +
                   'e2e_profile_targets "$1" "$2" "$3"')
         result = self.bash(script, json.dumps(placement), json.dumps(clusters), json.dumps(addons))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -153,7 +162,49 @@ class ProfileTests(unittest.TestCase):
         state = json.loads(self.state_path.read_text())
         self.assertEqual(state["cms"], self.initial["cms"])
         self.assertEqual(len(state["history"]), 7 * len(self.initial["cms"]))
-        self.assertEqual(state["last_context"], "original-context")
+        self.assert_own_context()
+
+    def test_a_moved_context_does_not_move_the_run(self):
+        """Another terminal switches the current context to a spoke. The rest of the run and its restore stay
+        on the hub, and the other terminal stays on the spoke."""
+        state = fixture_state()
+        state["mode"] = "context_moves"
+        self.state_path.write_text(json.dumps(state))
+        result = subprocess.run([str(ROOT / "bin/rs-e2e"), "--percentile-profiles"], env=self.env, text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Phase 10p: PASS", result.stdout)
+        self.assertEqual(json.loads(self.state_path.read_text())["cms"], self.initial["cms"])
+        self.assert_own_context(users="spoke")
+
+    def test_the_context_of_a_run(self):
+        """Any name works, also with the default kubeconfig, and while the user's own context is a cluster that
+        does not answer. A context that does not exist stops the run."""
+        default = {key: value for key, value in dict(self.env, HOME=str(self.path)).items() if key != "KUBECONFIG"}
+        for env, users, status, text in (
+                (dict(self.env, HUB_CONTEXT="my hub"), "original-context", 0, "Phase 10p: PASS"),
+                (default, "dead-spoke", 0, "Phase 10p: PASS"),
+                (dict(self.env, HUB_CONTEXT="gone"), "original-context", 1, "Failed to switch to context: gone")):
+            with self.subTest(hub=env["HUB_CONTEXT"], users=users):
+                self.kubeconfig.write_text(json.dumps(dict(USER_CONFIG, **{"current-context": users})))
+                result = subprocess.run([str(ROOT / "bin/rs-e2e"), "--percentile-profiles"], env=env,
+                                        text=True, capture_output=True, timeout=90)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(text, result.stdout + result.stderr)
+                self.assertEqual(json.loads(self.state_path.read_text())["cms"], self.initial["cms"])
+                self.assert_own_context(users)
+
+    def test_no_run_without_a_release(self):
+        """The phases and what they expect depend on it, so a hub that does not say it is left alone."""
+        state = fixture_state()
+        state["mode"] = "mch_fails"
+        self.state_path.write_text(json.dumps(state))
+        result = subprocess.run([str(ROOT / "bin/rs-e2e"), "--percentile-profiles"], env=dict(self.env, RS_RELEASE=""),
+                                text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Could not read the MultiClusterHub, so the ACM release is not known", result.stderr)
+        self.assertNotIn("Phase 10p", result.stdout)
+        self.assertEqual(json.loads(self.state_path.read_text())["history"], [])
+        self.assert_own_context()
 
     def test_failed_invalid_patch_is_failure(self):
         """A rejected API request cannot be mistaken for successful operator validation."""
@@ -181,11 +232,12 @@ class ProfileTests(unittest.TestCase):
                 if changed or process.poll() is not None:
                     break
                 time.sleep(0.05)
-            self.assertTrue(changed, "phase did not reach its first mutation")
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=20)
+            self.assertTrue(changed, "phase did not reach its first mutation\n" + stdout + stderr)
             self.assertEqual(process.returncode, 143, stdout + stderr)
             self.assertEqual(json.loads(self.state_path.read_text())["cms"], self.initial["cms"])
+            self.assert_own_context()
         finally:
             if process.poll() is None:
                 process.terminate()

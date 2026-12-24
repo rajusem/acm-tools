@@ -7,7 +7,7 @@
 #   setup-observability [options]
 #   setup-observability --skip-object-store   # Use existing object storage
 #   setup-observability --enable-rightsizing   # Also enable right-sizing
-#   setup-observability --status              # Show observability status
+#   setup-observability status                # Show observability status
 #
 # Sets up:
 #   1. Observability namespace
@@ -262,6 +262,14 @@ cleanup_stuck_manifestworks() {
     fi
 }
 
+# Install the observability stack (namespace, pull secret, object storage, MCO CR)
+# and wait for MCO to be Ready. An existing thanos-object-storage secret is kept.
+# Args: --skip-object-store (or --skip-minio), --enable-rightsizing, --mcoa-mode,
+#   --force-cleanup-mw, --wait-timeout <seconds>. An unknown one exits 1.
+# Cluster changes: applies the manifests; with --force-cleanup-mw removes the
+#   finalizers of stuck MCOA ManifestWorks and restarts MCOA; with
+#   --enable-rightsizing or --mcoa-mode runs rs-mode-switch.
+# Returns: 0, also when MCO is not Ready in time (logged as a warning).
 do_install() {
     local skip_object_store=false
     local enable_rs=false
@@ -315,8 +323,9 @@ EOF
     # An existing thanos-object-storage secret is kept as-is: `uninstall` keeps
     # storage, and rs-e2e reinstalls unattended, so overwriting it would silently
     # move MCO to empty storage (e.g. from external S3 to in-cluster SeaweedFS).
+    # A secret that cannot be read counts as existing.
     local keep_secret=false existing_endpoint=""
-    if resource_exists secret thanos-object-storage "$OBS_NAMESPACE"; then
+    if ! not_resource_exists secret thanos-object-storage "$OBS_NAMESPACE"; then
         keep_secret=true
         existing_endpoint=$(existing_storage_endpoint)
     fi
@@ -409,13 +418,15 @@ EOF
     print_separator
 }
 
+# Delete the MCO CR after a confirmation, then check that the right-sizing
+# resources of the mode it ran in are gone (verify_rs_cleanup).
 do_uninstall() {
     log_step "Removing MCO CR"
 
-    if resource_exists mco "$MCO_NAME"; then
+    if ! not_resource_exists mco "$MCO_NAME"; then
         # Read RS mode BEFORE deletion — MCO CR annotation is gone after delete
         local rs_mode
-        if release_is_50; then
+        if release_is_5x; then
             rs_mode="mcoa"
         elif release_is_216; then
             rs_mode="mco"
@@ -504,23 +515,23 @@ verify_rs_cleanup() {
     done
 }
 
+# Print the state of the observability install (MCO, object storage, components) and the clusters.
+# Returns: 0 printed; 1 the MCO CR or the ManagedClusters could not be read.
 do_status() {
     log_step "Observability Status"
     echo ""
 
     # MCO CR
-    if resource_exists mco "$MCO_NAME"; then
-        local ready
-        ready=$(get_resource_field mco "$MCO_NAME" "" '{.status.conditions[?(@.type=="Ready")].status}')
-        if [[ "$ready" == "True" ]]; then
-            log_success "MCO CR: Ready"
-        else
-            local reason
-            reason=$(get_resource_field mco "$MCO_NAME" "" '{.status.conditions[?(@.type=="Ready")].message}')
-            log_warn "MCO CR: Not Ready ($reason)"
-        fi
-    else
+    local mco rc=0
+    if ! mco=$(mco_cr_json); then
+        log_error "MCO CR: could not be read"
+        rc=1
+    elif [[ -z "$mco" ]]; then
         log_warn "MCO CR: not found"
+    elif [[ "$(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Ready").status')" == "True" ]]; then
+        log_success "MCO CR: Ready"
+    else
+        log_warn "MCO CR: Not Ready ($(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Ready").message'))"
     fi
 
     # Stuck ManifestWorks
@@ -577,18 +588,18 @@ do_status() {
     # ManagedClusters
     echo ""
     log_info "ManagedClusters:"
-    $KUBE_CLI get managedcluster --no-headers 2>/dev/null | while read -r line; do
-        local name status
-        name=$(echo "$line" | awk '{print $1}')
-        status=$(echo "$line" | awk '{print $4}')
-        if [[ "$status" == "True" ]]; then
+    local rows name avail
+    rows=$(managed_cluster_rows) || return 1
+    while read -r name _ avail _; do
+        if [[ "$avail" == "True" ]]; then
             log_success "  $name: Available"
-        else
-            log_warn "  $name: $status"
+        elif [[ -n "$name" ]]; then
+            log_warn "  $name: Available=$avail"
         fi
-    done
+    done <<< "$rows"
 
     echo ""
+    return "$rc"
 }
 
 # --- Main ---

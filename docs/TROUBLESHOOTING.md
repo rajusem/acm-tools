@@ -33,7 +33,7 @@ MCOA no longer creates Placement or PlacementDecision CRs. Instead, it uses **in
 
 **Symptom**: `rs-status` shows ManifestWork PrometheusRules: 0 even though MCOA mode is active and ADC has RS "enabled".
 
-**Root cause**: The `rs-namespace-config` / `rs-virt-config` ConfigMaps may have restrictive `placementConfiguration` predicates that don't match any clusters, or MCOA may not have reconciled after an ADC change.
+**Root cause**: The `rs-namespace-config`, `rs-virt-config`, `rs-workload-config` or `rs-pod-config` ConfigMap may have a restrictive `placementConfiguration` that doesn't match any clusters, or MCOA may not have reconciled after an ADC change.
 
 **Diagnosis**:
 ```bash
@@ -47,6 +47,8 @@ kubectl rollout restart deployment/multicluster-observability-addon-manager \
 ```
 
 **Fix**: If the `placementConfiguration` key in the config ConfigMaps has restrictive label selectors, verify that the target ManagedCluster objects have the required labels. If MCOA hasn't reconciled, restart the addon manager deployment.
+
+**Expected on a non-OpenShift cluster**: MCOA renders right-sizing PrometheusRules for OpenShift clusters only, and `rs-status` says so. If the cluster *is* OpenShift, look at the "MCOA vendor overrides" part of `rs-status`: a leftover `mcoa-override-vendor` annotation makes MCOA treat it as another vendor. Run the lift command printed there. The ACM 2.17 and 5.0 MCOA re-renders at once only when a label changes too: if the cluster has no `rs-e2e-vendor-trigger` label for the command to remove, the rules can take up to 10 minutes to come back.
 
 ## Evaluation interval not taking effect
 
@@ -63,7 +65,8 @@ kubectl rollout restart deployment/multicluster-observability-addon-manager \
 **Diagnosis**:
 
 ```bash
-oc get configmap rs-namespace-config rs-virt-config \
+# rs-workload-config and rs-pod-config exist from ACM 5.1
+oc get configmap rs-namespace-config rs-virt-config rs-workload-config rs-pod-config \
   -n open-cluster-management-observability -o yaml
 oc logs deploy/multicluster-observability-addon-manager \
   -n open-cluster-management-observability --tail=500 | \
@@ -466,7 +469,7 @@ spec:
 EOF
 ```
 
-This is now handled automatically by `add-managed-cluster add`.
+`add-managed-cluster add` does this for a new import. It leaves a cluster that is already Available as it is.
 
 ---
 
@@ -1067,7 +1070,7 @@ kubectl logs -n open-cluster-management \
   -l name=multicluster-observability-operator --tail=100 | grep -i "right-siz"
 
 # List all RS-related resources on hub
-# MCO mode:
+# MCO mode (a feature with a namespaceBinding has them in that namespace):
 kubectl get placement,placementdecision -n open-cluster-management-global-set | grep rs-
 kubectl get policy -n open-cluster-management-global-set | grep rs-
 # MCOA mode (in-memory predicates, ConfigMap-stored):
@@ -1145,9 +1148,9 @@ oc get mco observability 2>&1  # should be NotFound
 |-----------|--------------|------------|
 | MCO Operator | `open-cluster-management` | MCH |
 | MCOA Addon Manager | `open-cluster-management-observability` | MCO |
-| RS Placements | `open-cluster-management-global-set` | MCO (Policy mode only) |
+| RS Placements | `open-cluster-management-global-set`, or the `namespaceBinding` of the feature | MCO (Policy mode only) |
 | RS ConfigMaps | `open-cluster-management-observability` | MCO or MCOA (shared, never deleted during mode switch) |
-| RS Policies | `open-cluster-management-global-set` | MCO (Policy mode only) |
+| RS Policies | `open-cluster-management-global-set`, or the `namespaceBinding` of the feature | MCO (Policy mode only) |
 | RS ManifestWorks | per managed cluster namespace | MCOA (ManifestWork mode only) |
 | CMA | cluster-scoped | MCO |
 | ADC | `open-cluster-management-observability` | MCO |

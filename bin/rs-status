@@ -60,9 +60,9 @@ status_config_json() {
 # Collect the rendered right-sizing rule-group intervals from every MCOA
 # ManifestWork, once per refresh. Call it in the parent shell before any
 # $(status_rendered_interval ...): a load inside $(...) is lost on return.
-# Globals: sets STATUS_RENDERED_INTERVALS ("slot<TAB>interval" lines; slots are
-#   namespace_rolling, namespace_daily, virtualization_rolling and
-#   virtualization_daily) and STATUS_MANIFESTWORKS_READY=true.
+# Globals: sets STATUS_RENDERED_INTERVALS ("slot<TAB>interval" lines; a slot is
+#   namespace, virtualization, workload or pod plus _rolling or _daily) and
+#   STATUS_MANIFESTWORKS_READY=true.
 status_load_manifestworks() {
     [[ "$STATUS_MANIFESTWORKS_READY" == "true" ]] && return 0
     STATUS_RENDERED_INTERVALS=""
@@ -117,7 +117,8 @@ status_interval_summary() {
 
 # Summarize the rendered interval of one ConfigMap's rolling or daily groups
 # across all MCOA ManifestWorks.
-# Args: ConfigMap name (rs-namespace-config|rs-virt-config), kind (rolling|daily).
+# Args: ConfigMap name (one of the four rs-*-config ConfigMaps), kind
+#   (rolling|daily).
 # Stdout: see status_interval_summary. Loads the ManifestWork cache if needed.
 # Returns: 0 printed; 1 unknown arguments or no rendered group.
 status_rendered_interval() {
@@ -207,19 +208,15 @@ status_print_interval() {
 # Fetch profile reports with one shared ManifestWork read and print JSON.
 # A feature that is absent or disabled, with no ConfigMap, is skipped rather than
 # reported as a read failure. Parse errors keep the reason from rs_profile_report.
+# Args: the MCO CR from mco_cr_json.
 # Stdout: one JSON object keyed by ConfigMap name.
 # Returns: 0 printed; 1 the report object could not be built.
 # Cluster changes: none.
 status_profile_reports() {
-    local works cm object report result='{}' mco="" state
+    local works cm object report result='{}' state
     works=$(rs_profile_manifestworks_json 2>/dev/null) || works=null
-    mco=$($KUBE_CLI --context="$HUB_CONTEXT" get mco "$MCO_NAME" -o json --request-timeout=10s 2>/dev/null) || mco=""
     while IFS= read -r cm; do
-        if [[ -n "$mco" ]]; then
-            state=$(rs_profile_feature_state "$mco" "$cm")
-        else
-            state="enabled"
-        fi
+        state=$(rs_profile_feature_state "${1:-null}" "$cm")
         if object=$($KUBE_CLI --context="$HUB_CONTEXT" get configmap "$cm" -n "$OBS_NAMESPACE" \
                 -o json --request-timeout=10s 2>/dev/null); then
             report=$(rs_profile_report "$object" "$works") || true
@@ -233,7 +230,7 @@ status_profile_reports() {
         fi
         result=$(jq -c --arg cm "$cm" --argjson report "$report" '. + {($cm):$report}' <<< "$result") || return 1
     done < <(rs_profile_configmap_names)
-    printf '%s\n' "$result"
+    cat <<< "$result"   # not printf, see rs_profile_manifestworks_json
 }
 
 # Render one profile report from status_profile_reports. No cluster mutations.
@@ -269,32 +266,50 @@ while [[ $# -gt 0 ]]; do
         --watch)    WATCH_MODE=true; shift ;;
         --json)     JSON_MODE=true; shift ;;
         --release)
-            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, or 5.0"; exit 1; }
+            [[ -z "${2:-}" ]] && { log_error "--release requires 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             RS_RELEASE="${2}"
-            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0)$ ]] || { log_error "--release must be 2.16, 2.17, or 5.0"; exit 1; }
+            [[ "$RS_RELEASE" =~ ^(2\.16|2\.17|5\.0|5\.1)$ ]] || { log_error "--release must be 2.16, 2.17, 5.0, or 5.1"; exit 1; }
             shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         *) log_error "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
+# The first pod with a label.
+# Args: namespace, label selector.
+# Stdout: "<name> (<status>)"; nothing when there is no such pod.
+# Returns: 0 read; 1 the pods could not be read.
+status_pod() {
+    local pods
+    pods=$(kube_retry $KUBE_CLI get pods -n "$1" -l "$2" --no-headers --request-timeout=10s 2>/dev/null) || return 1
+    awk 'NR == 1 && NF {printf "%s (%s)", $1, $3}' <<< "$pods"
+}
+
 # Print the right-sizing dashboard: mode, MCO CR flags, AddOnDeploymentConfig,
 # RS ConfigMaps with their configured and rendered intervals, percentile profiles
-# in MCOA mode (including workload and pod rows), mode-specific resources, spoke
-# PrometheusRules (unless --hub-only), operator pods, COO/Perses and images.
+# in MCOA mode (including workload and pod rows), mode-specific resources (in
+# MCOA mode with the vendor overrides), spoke PrometheusRules (unless
+# --hub-only), operator pods, COO/Perses and images. A ManagedCluster that is
+# being deleted is named, not checked (mc_deleting_names says why).
 # With --json, prints show_status_json instead.
 # Each call is one --watch refresh.
 # Globals: resets STATUS_MANIFESTWORKS_READY and STATUS_RENDERED_INTERVALS;
 #   caches RS_YQ_V4 (rs_have_yq) for the helpers below.
 # Stdout: the dashboard. Reads the cluster only.
+# Returns: 0 printed, also when there is no MCO CR; 1 the MCO CR could not be read.
 show_status() {
+    local mco_json
     # Reset the ManifestWork cache so every --watch refresh rescans, and probe
     # yq once here so the $(...) helpers below inherit the cached answer.
     STATUS_MANIFESTWORKS_READY=false
     STATUS_RENDERED_INTERVALS=""
     rs_have_yq || true
+    if ! mco_json=$(mco_cr_json); then
+        log_error "Could not read the MCO CR '$MCO_NAME'"
+        return 1
+    fi
     if [[ "$JSON_MODE" == "true" ]]; then
-        show_status_json
+        show_status_json "$mco_json"
         return
     fi
 
@@ -303,21 +318,24 @@ show_status() {
     print_separator
     echo ""
 
-    if ! resource_exists mco "$MCO_NAME"; then
+    if [[ -z "$mco_json" ]]; then
         log_warn "MCO CR '$MCO_NAME' not found. Set up observability first:"
         log_info "  bin/setup-observability"
         return 0
     fi
 
     # ── Mode ──
-    local annotation=""
-    annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}" 2>/dev/null || echo "")
+    local annotation mcoa_active=false
+    annotation=$(mco_cr_field "$mco_json" ".metadata.annotations[\"$RS_ANNOTATION\"]")
+    [[ "$(get_current_mode "$mco_json")" != "mcoa" ]] || mcoa_active=true
 
-    local mcoa_active=false
-    if   release_is_50;                               then mcoa_active=true
-    elif release_is_217 && [[ -n "$annotation" ]];    then mcoa_active=true
-    fi
+    # Every ManagedCluster and its vendor (MCOA renders RS PrometheusRules for
+    # OpenShift clusters only). All are empty when the read failed.
+    local vendors mc_names deleting
+    vendors=$(mc_vendor_json) || vendors=""
+    deleting=$(mc_deleting_names "$vendors")
+    vendors=$(mc_not_deleting "$vendors")
+    mc_names=$(jq -r '.[].name' <<< "$vendors")
 
     local mode mode_color
     if [[ "$mcoa_active" == "true" ]]; then
@@ -326,23 +344,17 @@ show_status() {
         mode="MCO (Policy-based)"; mode_color="$BLUE"
     fi
     echo -e "  Mode:    ${mode_color}${BOLD}$mode${NC}"
-    echo -e "  Release: ACM $RS_RELEASE"
+    echo -e "  Release: ACM ${RS_MCH_VERSION:-$RS_RELEASE}"
     if release_is_217; then
         echo -e "  MCO CR:  annotation=${annotation:-<not set>}"
     fi
+    [[ -z "$deleting" ]] || echo -e "  ${YELLOW}Not checked, being deleted: $deleting${NC}"
 
     # ── MCO CR ──
     echo ""
     echo -e "${BOLD}  MCO CR (spec.capabilities.platform.analytics):${NC}"
     local ns_enabled virt_enabled wl_enabled pod_enabled
-    ns_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
-    virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
-    wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
-    pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' 2>/dev/null || echo "?")
+    IFS='|' read -r ns_enabled virt_enabled wl_enabled pod_enabled <<< "$(mco_rs_flags "$mco_json")"
 
     local ns_icon="$RED" virt_icon="$RED" wl_icon="$RED" pod_icon="$RED"
     [[ "$ns_enabled" == "true" ]] && ns_icon="$GREEN"
@@ -351,16 +363,14 @@ show_status() {
     [[ "$pod_enabled" == "true" ]] && pod_icon="$GREEN"
     echo -e "    ${ns_icon}Namespace:       $ns_enabled${NC}"
     echo -e "    ${virt_icon}Virtualization:  $virt_enabled${NC}"
-    if workload_pod_rs_supported || [[ "$wl_enabled" == "true" || "$wl_enabled" == "false" || "$pod_enabled" == "true" || "$pod_enabled" == "false" ]]; then
-        echo -e "    ${wl_icon}Workload:        ${wl_enabled:-unset}${NC}"
-        echo -e "    ${pod_icon}Pod:             ${pod_enabled:-unset}${NC}"
+    if workload_pod_rs_supported || [[ "$wl_enabled|$pod_enabled" != "unset|unset" ]]; then
+        echo -e "    ${wl_icon}Workload:        $wl_enabled${NC}"
+        echo -e "    ${pod_icon}Pod:             $pod_enabled${NC}"
     fi
 
-    local ns_binding virt_binding
-    ns_binding=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.namespaceBinding}' 2>/dev/null || echo "")
-    virt_binding=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.namespaceBinding}' 2>/dev/null || echo "")
+    local ns_binding virt_binding analytics=.spec.capabilities.platform.analytics
+    ns_binding=$(mco_cr_field "$mco_json" "$analytics.namespaceRightSizingRecommendation.namespaceBinding")
+    virt_binding=$(mco_cr_field "$mco_json" "$analytics.virtualizationRightSizingRecommendation.namespaceBinding")
     echo -e "    NS Binding:      ${ns_binding:-(default: $GLOBAL_SET_NAMESPACE)}"
     echo -e "    Virt Binding:    ${virt_binding:-(default: $GLOBAL_SET_NAMESPACE)}"
 
@@ -368,9 +378,8 @@ show_status() {
     echo ""
     if [[ "$mcoa_active" == "true" ]]; then
         echo -e "${BOLD}  AddOnDeploymentConfig:${NC}"
-        local adc_json
-        adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" \
-            -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
+        local adc_json adc_unset=""
+        adc_json=$(mcoa_adc_json) || { adc_json=""; adc_unset="unknown (could not be read)"; }
 
         local ns_adc virt_adc wl_adc pod_adc
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null)
@@ -387,11 +396,11 @@ show_status() {
         [[ "$wl_adc" == "disabled" ]] && wl_adc_icon="$RED"
         [[ "$pod_adc" == "enabled" ]] && pod_adc_icon="$GREEN"
         [[ "$pod_adc" == "disabled" ]] && pod_adc_icon="$RED"
-        echo -e "    ${ns_adc_icon}platformNamespaceRightSizing:      ${ns_adc:-not set (auto-enables)}${NC}"
-        echo -e "    ${virt_adc_icon}platformVirtualizationRightSizing: ${virt_adc:-not set (auto-enables)}${NC}"
+        echo -e "    ${ns_adc_icon}platformNamespaceRightSizing:      ${ns_adc:-${adc_unset:-not set (auto-enables)}}${NC}"
+        echo -e "    ${virt_adc_icon}platformVirtualizationRightSizing: ${virt_adc:-${adc_unset:-not set (auto-enables)}}${NC}"
         if workload_pod_rs_supported || [[ -n "$wl_adc" || -n "$pod_adc" ]]; then
-            echo -e "    ${wl_adc_icon}platformWorkloadRightSizing:       ${wl_adc:-not set}${NC}"
-            echo -e "    ${pod_adc_icon}platformPodRightSizing:            ${pod_adc:-not set}${NC}"
+            echo -e "    ${wl_adc_icon}platformWorkloadRightSizing:       ${wl_adc:-${adc_unset:-not set}}${NC}"
+            echo -e "    ${pod_adc_icon}platformPodRightSizing:            ${pod_adc:-${adc_unset:-not set}}${NC}"
         fi
     else
         echo -e "${BOLD}  AddOnDeploymentConfig:${NC} ${BLUE}N/A (MCO mode)${NC}"
@@ -403,13 +412,16 @@ show_status() {
     status_load_manifestworks
     local profile_reports='{}'
     if [[ "$mcoa_active" == true ]]; then
-        profile_reports=$(status_profile_reports)
+        profile_reports=$(status_profile_reports "$mco_json")
     fi
+    local cm_state feature_state
     for cm in rs-namespace-config rs-virt-config rs-workload-config rs-pod-config; do
         if [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]] && [[ "$mcoa_active" != true ]]; then
             continue
         fi
-        if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
+        cm_state=$(resource_state configmap "$cm" "$OBS_NAMESPACE")
+        feature_state=$(rs_profile_feature_state "$mco_json" "$cm")
+        if [[ "$cm_state" == "present" ]]; then
             echo -e "    ${GREEN}$cm: exists${NC}"
             if [[ "$mcoa_active" == true ]]; then
                 status_print_profiles "$cm" "$profile_reports"
@@ -442,28 +454,16 @@ show_status() {
                     echo -e "      ${YELLOW}warning: evaluationInterval is coarser than evaluationInterval1d${NC}"
                 fi
             fi
-        elif [[ "$cm" == "rs-workload-config" || "$cm" == "rs-pod-config" ]]; then
-            continue
-        else
+        elif [[ "$cm_state" == "unreadable" ]]; then
+            echo -e "    ${RED}$cm: could not be read${NC}"
+        elif [[ "$cm" =~ ^rs-(namespace|virt)-config$ || "$feature_state" == "enabled" ]]; then
             echo -e "    ${RED}$cm: not found${NC}"
+        elif [[ "$feature_state" == "disabled" ]]; then
+            echo -e "    ${YELLOW}$cm: disabled${NC}"
+        else
+            echo -e "    $cm: not in ACM ${RS_MCH_VERSION:-$RS_RELEASE}"
         fi
     done
-    if [[ "$mcoa_active" == true ]]; then
-        local mco_json='{}' feature_state
-        mco_json=$($KUBE_CLI get mco "$MCO_NAME" -o json 2>/dev/null || echo '{}')
-        for cm in rs-workload-config rs-pod-config; do
-            feature_state=$(rs_profile_feature_state "$mco_json" "$cm")
-            if resource_exists configmap "$cm" "$OBS_NAMESPACE"; then
-                continue
-            elif [[ "$feature_state" == "enabled" ]]; then
-                echo -e "    ${RED}$cm: not found${NC}"
-            elif [[ "$feature_state" == "disabled" ]]; then
-                echo -e "    ${YELLOW}$cm: disabled${NC}"
-            else
-                echo -e "    $cm: not in ACM $RS_RELEASE"
-            fi
-        done
-    fi
 
     # ── Mode-specific resources ──
     echo ""
@@ -478,7 +478,7 @@ show_status() {
         echo ""
         echo -e "${BOLD}  ManagedClusterAddon specHash:${NC}"
         local any_empty_hash=false
-        for spoke_name in $($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        for spoke_name in $mc_names; do
             local spec_hash
             spec_hash=$($KUBE_CLI get managedclusteraddon "$MCOA_NAME" -n "$spoke_name" \
                 -o jsonpath='{.status.configReferences[0].desiredConfig.specHash}' 2>/dev/null || echo "")
@@ -496,40 +496,61 @@ show_status() {
         # ManifestWorks
         echo ""
         echo -e "${BOLD}  ManifestWork PrometheusRules:${NC}"
-        local spoke_list
-        spoke_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
-        for spoke_name in $spoke_list; do
-            local pr_names=""
-            for mw in $($KUBE_CLI get manifestwork -n "$spoke_name" -o name 2>/dev/null | grep "$MCOA_MW_PATTERN" || true); do
-                local names
-                names=$($KUBE_CLI get "$mw" -n "$spoke_name" -o json 2>/dev/null | \
-                    jq -r '[.spec.workload.manifests[]? | select(.kind=="PrometheusRule") | select(.metadata.name | test("acm-rs")) | .metadata.name] | .[]' 2>/dev/null || true)
-                if [[ -n "$names" ]]; then
-                    pr_names="${pr_names:+$pr_names$'\n'}$names"
-                fi
-            done
+        [[ -n "$vendors" ]] || echo -e "    ${RED}Could not read the ManagedClusters${NC}"
+        for spoke_name in $mc_names; do
+            local pr_names="" vendor
+            vendor=$(mc_vendor_of "$vendors" "$spoke_name")
+            if ! pr_names=$(mcoa_rs_rule_names "$spoke_name"); then
+                echo -e "    ${RED}$spoke_name: could not read ManifestWorks${NC}"
+                continue
+            fi
             if [[ -n "$pr_names" ]]; then
-                local pr_count
+                local pr_count pr_color="$GREEN" pr_note=""
                 pr_count=$(echo "$pr_names" | wc -l | tr -d ' ')
-                echo -e "    ${GREEN}$spoke_name: $pr_count PrometheusRule(s)${NC}"
+                if [[ "$vendor" == "non-openshift" ]]; then
+                    pr_color="$YELLOW"; pr_note=" (non-OpenShift: MCOA should render none)"
+                fi
+                echo -e "    ${pr_color}$spoke_name: $pr_count PrometheusRule(s)$pr_note${NC}"
                 echo "$pr_names" | while read -r name; do
-                    echo -e "      ${GREEN}- $name${NC}"
+                    echo -e "      ${pr_color}- $name${NC}"
                 done
+            elif [[ "$vendor" == "non-openshift" ]]; then
+                echo "    $spoke_name: 0 PrometheusRules (non-OpenShift: MCOA renders none)"
             else
                 echo -e "    ${RED}$spoke_name: 0 PrometheusRules${NC}"
             fi
         done
+
+        # Vendor overrides change what MCOA renders: a leftover one makes an
+        # OpenShift cluster lose its RS PrometheusRules.
+        local override_lines override_line
+        override_lines=$(mc_vendor_override_lines "$vendors")
+        if [[ -n "$override_lines" ]]; then
+            echo ""
+            echo -e "${BOLD}  MCOA vendor overrides:${NC}"
+            while IFS= read -r override_line; do
+                echo -e "    ${YELLOW}$override_line${NC}"
+                echo "      lift: $(mc_vendor_lift_hint "${override_line%%:*}")"
+            done <<< "$override_lines"
+            echo "    $MCOA_VENDOR_OVERRIDE_NOTE"
+        fi
     else
         # MCO mode
-        echo -e "${BOLD}  MCO Policy Resources (${GLOBAL_SET_NAMESPACE}):${NC}"
-        for res_type_name in "policy:rs-prom-rules-policy" "policy:rs-virt-prom-rules-policy" "placement:rs-placement" "placement:rs-virt-placement" "placementbinding:rs-policyset-binding" "placementbinding:rs-virt-policyset-binding"; do
-            local rtype="${res_type_name%%:*}"
-            local rname="${res_type_name##*:}"
-            if resource_exists "$rtype" "$rname" "$GLOBAL_SET_NAMESPACE"; then
-                echo -e "    ${GREEN}$rtype/$rname: exists${NC}"
-            else
-                echo -e "    ${RED}$rtype/$rname: not found${NC}"
-            fi
+        echo -e "${BOLD}  MCO Policy Resources:${NC}"
+        # Fully-qualified types: Kyverno has a Policy, too.
+        local res_type_name rtype rname rns
+        for res_type_name in "policy.policy:rs-prom-rules-policy" "policy.policy:rs-virt-prom-rules-policy" "placement.cluster:rs-placement" "placement.cluster:rs-virt-placement" "placementbinding.policy:rs-policyset-binding" "placementbinding.policy:rs-virt-policyset-binding"; do
+            rtype="${res_type_name%%:*}"
+            rname="${res_type_name##*:}"
+            case "$rname" in
+                rs-virt-*) rns=$(rs_policy_namespace "$mco_json" rs-virt-config) ;;
+                *)         rns=$(rs_policy_namespace "$mco_json" rs-namespace-config) ;;
+            esac
+            case "$(resource_state "$rtype.open-cluster-management.io" "$rname" "$rns")" in
+                present) echo -e "    ${GREEN}${rtype%%.*}/$rname ($rns): exists${NC}" ;;
+                absent)  echo -e "    ${RED}${rtype%%.*}/$rname ($rns): not found${NC}" ;;
+                *)       echo -e "    ${RED}${rtype%%.*}/$rname ($rns): could not be read${NC}" ;;
+            esac
         done
     fi
 
@@ -538,9 +559,8 @@ show_status() {
         echo ""
         echo -e "${BOLD}  Spoke PrometheusRules:${NC}"
 
-        local mc_list checked_contexts=""
-        mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "")
-        for mc in $mc_list; do
+        local checked_contexts=""
+        for mc in $mc_names; do
             local ctx
             ctx=$(mc_to_context "$mc")
 
@@ -554,15 +574,25 @@ show_status() {
             checked_contexts="$checked_contexts $ctx"
 
             if switch_context "$ctx" 2>/dev/null; then
-                local rules
-                rules=$($KUBE_CLI get prometheusrule -n openshift-monitoring --no-headers 2>/dev/null | grep -i "rs-\|acm-rs" || true)
+                local rules color="$GREEN" note=""
+                if [[ "$mcoa_active" == "true" && "$(mc_vendor_of "$vendors" "$mc")" == "non-openshift" ]]; then
+                    color="$YELLOW"; note=" (non-OpenShift: MCOA should render none)"
+                fi
+                # Without the PrometheusRule CRD there are none; any other failure is not "none".
+                if ! rules=$($KUBE_CLI get prometheusrule -n openshift-monitoring --no-headers --request-timeout=10s 2>&1) &&
+                    [[ "$rules" != *"doesn't have a resource type"* ]]; then
+                    echo -e "    ${RED}$mc ($ctx): could not read the PrometheusRules${NC}"
+                    continue
+                fi
+                # Match the name column only: "rs-" can also be in a log line of the CLI.
+                rules=$(awk '$1 ~ /rs-|acm-rs/ {print $1}' <<< "$rules")
                 if [[ -n "$rules" ]]; then
-                    echo -e "    ${GREEN}$mc ($ctx):${NC}"
-                    echo "$rules" | while read -r line; do
-                        local name
-                        name=$(echo "$line" | awk '{print $1}')
-                        echo -e "      ${GREEN}- $name${NC}"
+                    echo -e "    ${color}$mc ($ctx):$note${NC}"
+                    echo "$rules" | while read -r name; do
+                        echo -e "      ${color}- $name${NC}"
                     done
+                elif [[ -n "$note" ]]; then
+                    echo "    $mc ($ctx): no right-sizing PrometheusRules (non-OpenShift: MCOA renders none)"
                 else
                     echo -e "    ${RED}$mc ($ctx): no right-sizing PrometheusRules${NC}"
                 fi
@@ -570,8 +600,10 @@ show_status() {
                 echo -e "    ${RED}$mc ($ctx): could not connect${NC}"
             fi
         done
-        if [[ "$SPOKE_FILTER_SET" == "true" && -z "${checked_contexts// }" ]]; then
-            echo -e "    ${YELLOW}No managed cluster mapped to spoke context '$SPOKE'${NC}"
+        if [[ -z "$vendors" ]]; then
+            echo -e "    ${RED}Could not read the ManagedClusters${NC}"
+        elif [[ "$SPOKE_FILTER_SET" == "true" && -z "${checked_contexts// }" ]]; then
+            echo -e "    ${YELLOW}No managed cluster to check for spoke context '$SPOKE'${NC}"
         fi
         switch_context "$HUB_CONTEXT" &>/dev/null || log_warn "Failed to restore hub context — subsequent output may be incorrect"
     fi
@@ -579,10 +611,9 @@ show_status() {
     # ── Operator Pods ──
     echo ""
     echo -e "${BOLD}  Operator Pods:${NC}"
-    local mco_pod_status mco_pod_phase
-    mco_pod_status=$($KUBE_CLI get pods -n "$ACM_NAMESPACE" -l name=multicluster-observability-operator --no-headers 2>/dev/null | awk '{printf "%s (%s)", $1, $3}' | head -1)
-    mco_pod_phase=$($KUBE_CLI get pods -n "$ACM_NAMESPACE" -l name=multicluster-observability-operator --no-headers 2>/dev/null | awk '{print $3}' | head -1)
-    if [[ "$mco_pod_phase" == "Running" ]]; then
+    local mco_pod_status
+    mco_pod_status=$(status_pod "$ACM_NAMESPACE" name=multicluster-observability-operator) || mco_pod_status="could not be read"
+    if [[ "$mco_pod_status" == *"(Running)" ]]; then
         echo -e "    ${GREEN}MCO:  $mco_pod_status${NC}"
     elif [[ -n "$mco_pod_status" ]]; then
         echo -e "    ${RED}MCO:  $mco_pod_status${NC}"
@@ -590,13 +621,9 @@ show_status() {
         echo -e "    ${RED}MCO:  not found${NC}"
     fi
 
-    local mcoa_pod_status
-    mcoa_pod_status=$($KUBE_CLI get pods -n "$OBS_NAMESPACE" -l app=$MCOA_DEPLOY --no-headers 2>/dev/null | awk '{printf "%s (%s)", $1, $3}' | head -1)
-
     # Check if MCOA pod state is correct for the current mode
+    local mcoa_pod_status
     local mcoa_has_other_caps=false
-    local mco_caps
-    mco_caps=$($KUBE_CLI get mco "$MCO_NAME" -o json 2>/dev/null || echo "{}")
     # Check if any non-RS MCOA capability is enabled
     for cap_path in \
         '.spec.capabilities.platform.logs.collection.enabled' \
@@ -606,15 +633,15 @@ show_status() {
         '.spec.capabilities.userWorkloads.traces.collection.collector.enabled' \
         '.spec.capabilities.userWorkloads.traces.collection.instrumentation.enabled' \
         '.spec.capabilities.userWorkloads.metrics.default.enabled'; do
-        local val
-        val=$(echo "$mco_caps" | jq -r "$cap_path // false" 2>/dev/null)
-        if [[ "$val" == "true" ]]; then
+        if [[ "$(mco_cr_field "$mco_json" "$cap_path")" == "true" ]]; then
             mcoa_has_other_caps=true
             break
         fi
     done
 
-    if [[ "$mcoa_active" == "true" ]] || [[ "$mcoa_has_other_caps" == "true" ]]; then
+    if ! mcoa_pod_status=$(status_pod "$OBS_NAMESPACE" "app=$MCOA_DEPLOY"); then
+        echo -e "    ${RED}MCOA: could not be read${NC}"
+    elif [[ "$mcoa_active" == "true" ]] || [[ "$mcoa_has_other_caps" == "true" ]]; then
         # MCOA should be running
         if [[ -n "$mcoa_pod_status" ]]; then
             echo -e "    ${GREEN}MCOA: $mcoa_pod_status${NC}"
@@ -632,21 +659,19 @@ show_status() {
 
     # ── COO + Perses ──
     if [[ "$mcoa_active" == "true" ]]; then
-        local coo_ns="openshift-cluster-observability-operator"
+        local coo coo_rc=0
         echo ""
         echo -e "${BOLD}  Cluster Observability Operator (COO):${NC}"
-        if check_coo_installed; then
-            local coo_phase
-            coo_phase=$($KUBE_CLI get csv -n openshift-operators --no-headers 2>/dev/null | \
-                awk '/^cluster-observability-operator/{print $NF}')
-            echo -e "    ${GREEN}COO: installed (${coo_phase:-unknown})${NC}"
-        else
-            echo -e "    ${RED}COO: not installed (required for Perses dashboards)${NC}"
-        fi
+        coo=$(coo_csv) || coo_rc=$?
+        case "$coo_rc" in
+            0) echo -e "    ${GREEN}COO: installed (${coo##* })${NC}" ;;
+            1) echo -e "    ${RED}COO: not installed (required for Perses dashboards)${NC}" ;;
+            *) echo -e "    ${RED}COO: could not be read${NC}" ;;
+        esac
 
         # Perses pod
         local perses_phase
-        perses_phase=$($KUBE_CLI get pods -n "$coo_ns" --no-headers 2>/dev/null | awk '/^perses-/{print $3; exit}')
+        perses_phase=$(perses_pod | awk '{print $3}') || perses_phase="could not be read"
         if [[ "$perses_phase" == "Running" ]]; then
             echo -e "    ${GREEN}Perses pod: Running${NC}"
         elif [[ -n "$perses_phase" ]]; then
@@ -693,43 +718,43 @@ show_status() {
     print_separator
 }
 
-# Print the right-sizing state as one JSON object: mode, release, the MCO
-# mode annotation, the MCO CR feature flags, the AddOnDeploymentConfig
-# variables (MCOA mode), rs_config for both RS ConfigMaps (null when a
-# ConfigMap is missing; see status_rs_config_json) and profiles for every
-# profile ConfigMap in MCOA mode.
+# Print the right-sizing state as one JSON object: mode, release (the behavior the
+# tools use, such as 5.0 for every detected 5.x), mch_version (the version the hub
+# reports; null with --release), the MCO mode annotation, the MCO CR feature flags
+# (a flag is null when it is not set, mco_cr when there is no MCO CR), the
+# AddOnDeploymentConfig variables (MCOA mode; adc is null when it could not be read, a
+# variable is null when it is not set), rs_config for the four RS ConfigMaps (null when a
+# ConfigMap is missing, with source unreadable when it could not be read; see
+# status_rs_config_json), profiles for every profile ConfigMap in MCOA mode, and
+# vendor_overrides in MCOA mode.
+# Args: the MCO CR from mco_cr_json (empty when there is none).
 # Globals: loads STATUS_RENDERED_INTERVALS (status_load_manifestworks).
 # Stdout: the JSON object. Reads the cluster only.
 show_status_json() {
-    local annotation="" ns_enabled virt_enabled wl_enabled pod_enabled ns_adc virt_adc wl_adc pod_adc ns_config_json virt_config_json wl_config_json pod_config_json
+    local mco_json="${1:-null}" annotation ns_adc virt_adc wl_adc pod_adc ns_config_json virt_config_json wl_config_json pod_config_json
 
-    annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}" 2>/dev/null || echo "")
-    ns_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
-    virt_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
-    wl_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
-    pod_enabled=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath='{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' 2>/dev/null || echo "null")
+    annotation=$(mco_cr_field "$mco_json" ".metadata.annotations[\"$RS_ANNOTATION\"]")
 
-    local mcoa_active=false
-    if   release_is_50;                               then mcoa_active=true
-    elif release_is_217 && [[ -n "$annotation" ]];    then mcoa_active=true
-    fi
-
-    local mode="mco"
-    [[ "$mcoa_active" == "true" ]] && mode="mcoa"
+    local mode mcoa_active=false
+    mode=$(get_current_mode "$mco_json")
+    [[ "$mode" != "mcoa" ]] || mcoa_active=true
     local profile_reports='null'
     if [[ "$mcoa_active" == true ]]; then
-        profile_reports=$(status_profile_reports)
+        profile_reports=$(status_profile_reports "$mco_json")
     fi
 
+    # MCOA mode: the clusters that carry a vendor override, [] when none, null
+    # when the ManagedClusters could not be read. MCO mode: null.
+    local vendor_overrides='null' vendors
+    if [[ "$mcoa_active" == true ]] && vendors=$(mc_vendor_json); then
+        vendor_overrides=$(jq -c '[.[] | select(.override != null or .trigger != null) | del(.deleting)]' <<< "$vendors")
+    fi
+
+    local adc_read=true
     ns_adc="null"; virt_adc="null"; wl_adc="null"; pod_adc="null"
     if [[ "$mcoa_active" == "true" ]]; then
         local adc_json
-        adc_json=$($KUBE_CLI get addondeploymentconfig "$MCOA_NAME" -n "$OBS_NAMESPACE" -o json 2>/dev/null || echo "{}")
+        adc_json=$(mcoa_adc_json) || adc_read=false
         ns_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformNamespaceRightSizing") | .value' 2>/dev/null || echo "null")
         virt_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformVirtualizationRightSizing") | .value' 2>/dev/null || echo "null")
         wl_adc=$(echo "$adc_json" | jq -r '.spec.customizedVariables[]? | select(.name=="platformWorkloadRightSizing") | .value' 2>/dev/null || echo "null")
@@ -741,27 +766,18 @@ show_status_json() {
     wl_config_json="null"
     pod_config_json="null"
     status_load_manifestworks
-    if resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
-        ns_config_json=$(status_rs_config_json rs-namespace-config)
-    fi
-    if resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
-        virt_config_json=$(status_rs_config_json rs-virt-config)
-    fi
-    if resource_exists configmap rs-workload-config "$OBS_NAMESPACE"; then
-        wl_config_json=$(status_rs_config_json rs-workload-config)
-    fi
-    if resource_exists configmap rs-pod-config "$OBS_NAMESPACE"; then
-        pod_config_json=$(status_rs_config_json rs-pod-config)
-    fi
+    not_resource_exists configmap rs-namespace-config "$OBS_NAMESPACE" || ns_config_json=$(status_rs_config_json rs-namespace-config)
+    not_resource_exists configmap rs-virt-config "$OBS_NAMESPACE" || virt_config_json=$(status_rs_config_json rs-virt-config)
+    not_resource_exists configmap rs-workload-config "$OBS_NAMESPACE" || wl_config_json=$(status_rs_config_json rs-workload-config)
+    not_resource_exists configmap rs-pod-config "$OBS_NAMESPACE" || pod_config_json=$(status_rs_config_json rs-pod-config)
 
     jq -n \
         --arg mode "$mode" \
         --arg release "$RS_RELEASE" \
+        --arg mch_version "${RS_MCH_VERSION:-}" \
         --arg annotation "$annotation" \
-        --arg ns_enabled "$ns_enabled" \
-        --arg virt_enabled "$virt_enabled" \
-        --arg wl_enabled "${wl_enabled:-null}" \
-        --arg pod_enabled "${pod_enabled:-null}" \
+        --argjson mco "$mco_json" \
+        --argjson adc_read "$adc_read" \
         --arg ns_adc "${ns_adc:-null}" \
         --arg virt_adc "${virt_adc:-null}" \
         --arg wl_adc "${wl_adc:-null}" \
@@ -771,29 +787,32 @@ show_status_json() {
         --argjson wl_config "$wl_config_json" \
         --argjson pod_config "$pod_config_json" \
         --argjson profiles "$profile_reports" \
+        --argjson vendor_overrides "$vendor_overrides" \
         '{
             mode: $mode,
             release: $release,
+            mch_version: (if $mch_version == "" then null else $mch_version end),
             annotation: $annotation,
-            mco_cr: {
-                namespace_enabled: ($ns_enabled == "true"),
-                virtualization_enabled: ($virt_enabled == "true"),
-                workload_enabled: (if $wl_enabled == "true" then true elif $wl_enabled == "false" then false else null end),
-                pod_enabled: (if $pod_enabled == "true" then true elif $pod_enabled == "false" then false else null end)
-            },
-            adc: {
+            mco_cr: (if $mco == null then null else $mco.spec.capabilities.platform.analytics | {
+                namespace_enabled: .namespaceRightSizingRecommendation.enabled,
+                virtualization_enabled: .virtualizationRightSizingRecommendation.enabled,
+                workload_enabled: .workloadRightSizingRecommendation.enabled,
+                pod_enabled: .podRightSizingRecommendation.enabled
+            } end),
+            adc: (if $adc_read then {
                 namespace: (if $ns_adc == "null" or $ns_adc == "" then null else $ns_adc end),
                 virtualization: (if $virt_adc == "null" or $virt_adc == "" then null else $virt_adc end),
                 workload: (if $wl_adc == "null" or $wl_adc == "" then null else $wl_adc end),
                 pod: (if $pod_adc == "null" or $pod_adc == "" then null else $pod_adc end)
-            },
+            } else null end),
             rs_config: {
                 namespace: $ns_config,
                 virtualization: $virt_config,
                 workload: $wl_config,
                 pod: $pod_config
             },
-            profiles: $profiles
+            profiles: $profiles,
+            vendor_overrides: $vendor_overrides
         }'
 }
 
@@ -814,7 +833,7 @@ fi
 if [[ "$WATCH_MODE" == "true" ]]; then
     while true; do
         clear
-        show_status
+        show_status || true   # a failed read is on the screen; the next refresh can work
         echo ""
         echo -e "${BLUE}Refreshing every 10s... (Ctrl+C to stop)${NC}"
         sleep 10

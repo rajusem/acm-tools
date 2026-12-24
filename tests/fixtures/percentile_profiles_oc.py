@@ -108,12 +108,32 @@ def fixture_works(state):
     return {"items": items}
 
 
+def current_context(new=None, file=0):
+    """Read or set the current context as oc does: the first file of $KUBECONFIG that names one decides,
+    and a change goes to the first file. The context must be in one of the files."""
+    paths = (os.environ.get("KUBECONFIG") or str(Path.home() / ".kube/config")).split(os.pathsep)
+    files = [Path(name) for name in paths if Path(name).is_file()]
+    configs = [json.loads(name.read_text()) for name in files]
+    if new is not None:
+        if not any(new in config.get("contexts", []) for config in configs):
+            sys.exit(f'error: no context exists with the name: "{new}"')
+        files[file].write_text(json.dumps(dict(configs[file], **{"current-context": new})))
+        return new
+    return next((config["current-context"] for config in configs if config.get("current-context")), "")
+
+
 def mock_cli():
     """Handle a synthetic oc invocation; never invoke a real cluster client."""
     path = Path(os.environ["PROFILE_TEST_STATE"])
     state = json.loads(path.read_text())
     args = [arg for arg in sys.argv[1:] if not arg.startswith(("--context=", "--request-timeout="))]
     output = args[args.index("-o") + 1] if "-o" in args else ""
+    contexts = [arg.partition("=")[2] for arg in sys.argv[1:] if arg.startswith("--context=")]
+    context = ([current_context()] + contexts)[-1]   # the last flag counts, as in oc
+    if args[0] == "cluster-info" and context == "dead-spoke":
+        sys.exit("The connection to the server fixture.invalid was refused")
+    if args[0] not in ("config", "cluster-info") and context != os.environ["HUB_CONTEXT"]:
+        sys.exit("Error from server (NotFound): this is not the hub")
 
     def save():
         """Persist the synthetic cluster so the next oc invocation sees it."""
@@ -132,12 +152,13 @@ def mock_cli():
         save()
 
     if args[:2] == ["config", "current-context"]:
-        emit("original-context")
+        emit(current_context())
     elif args[:2] == ["config", "use-context"]:
-        state["last_context"] = args[2]
-        save()
+        current_context(args[2])
     elif args[:1] == ["cluster-info"]:
         emit("Kubernetes control plane is running at https://fixture.invalid")
+    elif args[:2] == ["get", "mch"] and state["mode"] == "mch_fails":
+        sys.exit("Error from server (Forbidden): the MultiClusterHub cannot be read")
     elif args[:2] == ["get", "mch"]:
         emit("open-cluster-management" if "metadata.namespace" in output else "5.0.0")
     elif args[:2] == ["get", "mco"]:
@@ -186,6 +207,8 @@ def mock_cli():
                 rejected = True
                 config[field] = old.get(field, DEFAULTS[:])
         state["history"].append({"cm": cm, "invalid": rejected})
+        if state["mode"] == "context_moves":   # another terminal does this, in the user's own file
+            current_context("spoke", file=-1)
         if state["mode"] == "reject_invalid_patch" and rejected:
             save()
             print("Forbidden: synthetic rejected patch", file=sys.stderr)

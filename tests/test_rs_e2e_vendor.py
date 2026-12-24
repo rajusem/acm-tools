@@ -26,7 +26,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FUNCTIONS = [
     "expand_phase_ranges", "apply_release_phase_defaults", "wait_until",
     "ensure_mode",
-    "mc_openshift_names", "mc_is_openshift", "mcoa_mw_json", "mcoa_mw_vendor_summary",
+    "mc_is_openshift", "mcoa_mw_json", "mcoa_mw_vendor_summary",
     "mcoa_mw_rule_count", "mcoa_mw_rule_count_is", "mcoa_mw_nonocp_rendered", "mcoa_mw_rules_settled",
     "mcoa_mw_applied_current", "mcoa_mw_feedback_names", "mcoa_mw_feedback_line",
     "mcoa_mw_feedback_has", "mcoa_mw_feedback_lacks",
@@ -50,14 +50,14 @@ FUNCTIONS = [
     "mco_placements_ready", "policy_contains",
     "patch_incident_detection", "restore_incident_detection",
     "restore_captured_rs_configs", "print_captured_rs_state", "restore_captured_rs_state", "e2e_profile_patch",
-    "e2e_profile_restore", "e2e_restore_pending", "hub_api_answers", "stop_thanos_port_forward", "e2e_on_exit",
+    "e2e_profile_restore", "remove_test_objects", "e2e_restore_pending", "hub_api_answers", "stop_thanos_port_forward", "e2e_on_exit", "e2e_own_context",
     "verify_adc_state", "verify_adc_delegation",
     "namespace_spoke_cluster_name", "rs_recommendation_percentage", "check_ideal_range_recommendation",
     "assert_exists", "assert_not_exists", "wait_for_reconcile", "verify_adc_flags", "mw_namespace_rule_clusters",
     "patch_rs_rule_config", "mcoa_rs_rule_ok", "mcoa_manifestwork_rule_has_percentage",
-    "phase_0", "phase_0a", "phase_1", "phase_2a", "phase_2e", "phase_3", "phase_4", "phase_4a", "phase_5", "phase_6", "phase_7", "phase_8",
-    "phase_9a", "phase_9b", "phase_9d", "phase_9e", "phase_10a", "phase_11", "phase_12", "phase_13", "phase_14", "phase_15", "phase_16", "phase_21b",
-    "rs_interval_phase_abort", "patch_rs_intervals", "phase_10c",
+    "phase_0", "phase_0a", "phase_1", "phase_2a", "phase_2c", "phase_2e", "phase_3", "phase_4", "phase_4a", "phase_5", "phase_6", "phase_7", "phase_8",
+    "phase_9a", "phase_9b", "phase_9c", "phase_9d", "phase_9e", "phase_10a", "phase_11", "phase_12", "phase_13", "phase_14", "phase_15", "phase_16", "phase_21b",
+    "rs_interval_phase_abort", "patch_rs_intervals", "phase_10c", "phase_10d",
 ]
 
 # A fake kubectl. Fixtures live in $FAKE:
@@ -84,6 +84,7 @@ def mp($p):
             if $p[$k] == null then del(.[$k]) else .[$k] = (.[$k] | mp($p[$k])) end)
     else $p end;'
 fake_kube() {
+    [[ "$1" != --context=* ]] || shift
     local verb="$1" kind="$2"
     shift 2
     echo "$verb $kind $*" >> "$FAKE/calls"
@@ -235,10 +236,12 @@ patch_rs_features() { echo "patch_rs_features $*" >> "$FAKE/calls"; return 0; }
 # without the MCO CR, no_crd_<kind> one without that CRD. fail_<verb>_<kind> and
 # fail_get_<kind>_<name> fail that call, fail_install and fail_uninstall that of
 # setup-observability; drop_<verb>_<kind> fails only the next one, like a lost
-# connection. refuse holds a regular expression: a patch or an annotate that
-# matches it fails. signal_on_patch_mco holds the signal that each flag patch
-# sends to the script. Another context than the hub is a spoke. Every other kind
-# goes to fake_kube.
+# connection. refuse holds a regular expression: a change that matches it fails.
+# signal_on_patch_mco holds the signal that each flag patch sends to the script.
+# namespace_<name> is a namespace, and legacy lists the objects that phase 0a
+# applies until the operator restarts and deletes them. As in oc, the last
+# --context counts; another one than the hub is a spoke. Every other kind goes to
+# fake_kube.
 FEATURE_HUB = r'''
 RS_FEATURE_CMS='{"namespaceRightSizingRecommendation": "rs-namespace-config",
     "virtualizationRightSizingRecommendation": "rs-virt-config",
@@ -287,11 +290,12 @@ mcoa_render_manifestwork() {
                   spec: {workload: {manifests: .}}}]}' > "$FAKE/mw_$1.json"
 }
 hub_kube() {
-    if [[ "$1" == --context=* && "$1" != "--context=$HUB_CONTEXT" ]]; then
-        [[ "$2 $3" != "get prometheusrule" ]] || echo "acm-rs-namespace-prometheus-rules   1d"
+    local context="$HUB_CONTEXT"
+    while [[ "$1" == --context=* ]]; do context="${1#*=}"; shift; done
+    if [[ "$context" != "$HUB_CONTEXT" ]]; then
+        [[ "$1 $2" != "get prometheusrule" ]] || echo "acm-rs-namespace-prometheus-rules   1d"
         return 0
     fi
-    [[ "$1" != --context=* ]] || shift
     local verb="$1" kind="${2:-}" name="${3:-}" args=" $* " patch="" ns="" prev="" a
     for a in "$@"; do
         case "$prev" in -p) patch="$a" ;; -n) ns="$a" ;; esac
@@ -329,10 +333,7 @@ hub_kube() {
         echo "error: the server doesn't have a resource type \"$kind\"" >&2
         return 1
     fi
-    if [[ "$verb" == patch || "$verb" == annotate ]] && [[ -e "$FAKE/refuse" ]] &&
-            grep -E -f "$FAKE/refuse" <<< "$*" >/dev/null; then
-        return 1
-    fi
+    if [[ "$verb" != get && -e "$FAKE/refuse" ]] && grep -E -f "$FAKE/refuse" <<< "$*" >/dev/null; then return 1; fi
     case "$verb $kind" in
         "explain "*)
             [[ -e "$FAKE/old_crd" ]] || return 0
@@ -364,7 +365,9 @@ hub_kube() {
         "get policy"|"get placement"|"get placementbinding")
             a=namespace
             if [[ "$name" == rs-virt-* ]]; then a=virt; fi
-            if [[ "$(hub_is_mcoa)" == true ]] || ! jq -e --arg f "$a" --arg ns "$ns" --arg default "$GLOBAL_SET_NAMESPACE" '
+            if [[ -e "$FAKE/legacy" ]] && grep -x "$kind/$name" "$FAKE/legacy"; then
+                :   # the match is what -o name prints
+            elif [[ "$(hub_is_mcoa)" == true ]] || ! jq -e --arg f "$a" --arg ns "$ns" --arg default "$GLOBAL_SET_NAMESPACE" '
                     .cms["rs-\($f)-config"] != null and
                     (.analytics | to_entries[] | select(.key | startswith($f)) | .value.namespaceBinding // "" |
                      if . == "" then $default else . end) == $ns' "$FAKE/hub.json" >/dev/null; then
@@ -402,8 +405,14 @@ hub_kube() {
             mv "$FAKE/mc.tmp" "$FAKE/mcs.json" ;;
         "get mch") echo multiclusterhub ;;
         "get clustermanagementaddon") [[ "$args" == *" --ignore-not-found "* ]] ;;
-        "get --raw"|"config use-context"|"create namespace"|"delete namespace"|"rollout "*|"cluster-info "|"get pod"|"logs "*) ;;
-        "apply -f") cat >/dev/null ;;
+        "create namespace") : > "$FAKE/namespace_$name" ;;
+        "delete namespace") rm -f "${FAKE:?}/namespace_$name" ;;
+        "apply -f") awk '/^kind:/ {kind = tolower($2)} /^  name:/ && !n {n = $2} END {print kind "/" n}' >> "$FAKE/legacy" ;;
+        "rollout restart") rm -f "${FAKE:?}/legacy" ;;
+        "delete policy."*)   # every type that phase 0a creates, and only those with its label
+            [[ "$args" == *",placementbinding."*",placement."*" -n open-cluster-management-global-set -l observability.open-cluster-management.io/managed-by=analytics-rightsizing "* ]] || return 1
+            rm -f "${FAKE:?}/legacy" ;;
+        "get --raw"|"config use-context"|"rollout "*|"cluster-info "|"get pod"|"logs "*) ;;
         *) return 1 ;;
     esac
 }
@@ -434,7 +443,8 @@ def constants():
                  "PHASE_SKIP_REASON", "PHASE_PASS_NOTE", "MW_PR_COUNT", "MW_PR_ERRORS", "MW_PR_MISSING",
                  "RESULT_IDS", "RESULT_NAMES", "RESULT_STATUSES", "RESULT_NOTES", "RESULT_DURATIONS",
                  "TOTAL_PASS", "TOTAL_FAIL", "TOTAL_SKIP", "RS_FEATURE_MISMATCHES",
-                 "E2E_STOPPED_VM", "THANOS_PF_PID", "RS_BINDING_TEST_NS", "CURRENT_MODE", "FORCE_MODE"):
+                 "E2E_STOPPED_VM", "E2E_TEST_OBJECTS", "E2E_CONTEXT_FILE", "THANOS_PF_PID", "RS_BINDING_TEST_NS",
+                 "CURRENT_MODE", "FORCE_MODE"):
         out.append(re.search(r"^" + name + r"=.*$", SOURCE, re.M).group())
     out += re.findall(r"^E2E_(?:CAPTURED|PROFILE)_\w+=.*$", SOURCE, re.M)
     for name in ("MCOA_RS_TARGETS_JQ", "MCOA_RS_EVAL_JQ", "MCOA_RS_PERCENTAGE_JQ"):
@@ -935,8 +945,8 @@ class VendorTests(Harness):
         self.assertIn("Could not read the MCOA ManagedClusterAddOn on: spoke", reason)
 
     def test_count_mw_prometheusrules_is_vendor_aware(self):
-        """Rules on a non-OpenShift cluster are an error; an unreadable vendor falls
-        back to OpenShift; an unreadable cluster list is an error, not an empty fleet."""
+        """Rules on a non-OpenShift cluster are an error, and so is an unreadable cluster
+        list. A cluster that is being deleted is named and not counted."""
         self.put("mcs.json", {"items": [managedcluster({"vendor": "AKS"}, name="aks"),
                                         managedcluster(OCP, name="ocp")]})
         self.put("mw_aks.json", manifestworks(render(openshift=True)))
@@ -954,12 +964,15 @@ class VendorTests(Harness):
         self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 errors=0 count=2")
         self.assertIn("non-OpenShift vendor", result.stdout + result.stderr)
 
-        self.flag("fail_mc_list_json")
+        gone = managedcluster(OCP, name="gone")
+        gone["metadata"]["deletionTimestamp"] = "2026-12-21T00:00:00Z"
+        self.put("mcs.json", {"items": self.get("mcs.json")["items"] + [gone]})
+        self.put("mw_gone.json", {"items": []})
         result = self.bash(script, E="false")
-        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 errors=1 count=2")
-        self.assertIn("assuming every cluster is OpenShift", result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=0 errors=0 count=2")
+        self.assertIn("Not counted, being deleted: gone\n", result.stdout)
 
-        self.flag("fail_get_managedcluster")
+        self.flag("fail_mc_list_json")
         for expect_zero in ("false", "true"):
             with self.subTest(list_fails=expect_zero):
                 result = self.bash(script, E=expect_zero)
@@ -1346,6 +1359,9 @@ class VendorTests(Harness):
         for i in calls:
             with self.subTest(line=lines[i].strip()):
                 self.assertTrue("||" in lines[i] or lines[i + 1] == "}")
+                # A failure that nobody looks at is right only in a phase that fails anyway.
+                if re.search(r'["\w] \|\| true$', lines[i]):
+                    self.assertRegex("\n".join(lines[i + 1:i + 3]), r"_phase_abort |return 1|continue")
 
 
 class FeatureHarness(Harness):
@@ -1500,8 +1516,8 @@ class FeatureStateTests(FeatureHarness):
 
     def test_what_was_not_put_back_is_printed(self):
         """The captured settings are the only copy left, and the run must not end as a success."""
-        change = ('patch_rs_all_off; patch_rs_namespace_binding test test; sleep 9; '
-                  'printf %s "$REFUSE" > "$FAKE/$KNOB"; e2e_on_exit')
+        change = ('patch_rs_all_off; hub_kube create namespace test; E2E_TEST_OBJECTS=("delete namespace test"); '
+                  'patch_rs_namespace_binding test test; sleep 9; printf %s "$REFUSE" > "$FAKE/$KNOB"; e2e_on_exit')
         for knob, refuse, status, text in (
                 ("fail_patch_mco", "", 1, "Could not restore the captured right-sizing feature flags"),
                 ("refuse", "namespaceBinding", 1, "Could not restore the captured namespaceBinding"),
@@ -1528,20 +1544,66 @@ class FeatureStateTests(FeatureHarness):
                     self.assertIn(f"Original {cm} (prometheusRuleConfig, then placementConfiguration):\n"
                                   "      recommendationPercentage: 150\n      ---\n      spec:\n        numberOfClusters: 2", log)
                 self.assertNotIn("Original rs-workload-config", log)
+                # The namespace stays as long as namespaceBinding may name it.
+                self.assertEqual((self.fake / "namespace_test").exists(), status == 1)
+                self.assertEqual("remove it with: hub_kube --context=hub delete namespace test \n" in log, status == 1, log)
+
+    def test_the_printed_command_can_be_pasted(self):
+        """The JSON of a patch must reach oc as it is."""
+        entry = 'patch configmap rs-namespace-config --type=merge -p {"data":{"testKey":null}}'
+        self.hub()
+        self.flag("fail_get_--raw")
+        result = self.bash('E2E_TEST_OBJECTS=("$ENTRY"); e2e_on_exit', ENTRY=entry)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        command = re.search(r"remove it with: (.*)", ANSI.sub("", result.stderr)).group(1)
+        pasted = subprocess.run(["/bin/bash", "-c", 'hub_kube() { printf "%s\\n" "$@"; }; ' + command], text=True, capture_output=True)
+        self.assertEqual(pasted.stdout.splitlines(), ["--context=hub", *entry.split()], command)
+
+    def test_a_test_object_is_forgotten_when_it_is_gone(self):
+        script = """gone_kube() { echo "$ERROR" >&2; return 1; }; KUBE_CLI=gone_kube
+            E2E_TEST_OBJECTS=("label managedcluster spoke rs-e2e-filter-" "delete namespace test")
+            rc=0; remove_test_objects || rc=$?; echo "rc=$rc left=${#E2E_TEST_OBJECTS[@]}" """
+        for error, left in (('Error from server (NotFound): managedclusters "spoke" not found', "rc=0 left=0"),
+                            ('error: the server doesn\'t have a resource type "managedcluster"', "rc=0 left=0"),
+                            ("error: timed out waiting for the condition on namespaces/test", "rc=1 left=2")):
+            with self.subTest(error=error):
+                result = self.bash(script, ERROR=error)
+                self.assertEqual(result.stdout.splitlines()[-1], left, result.stderr)
+                self.assertEqual(result.stderr.count(error), int(left[3]) * 2, result.stderr)
+
+    def test_a_removal_is_tried_again(self):
+        """An API server that restarts refuses connections for a moment."""
+        result = self.bash("""late_kube() {
+                [[ ! -e "$FAKE/up" ]] || return 0
+                : > "$FAKE/up"; echo "The connection to the server hub:6443 was refused" >&2; return 1
+            }; KUBE_CLI=late_kube
+            E2E_TEST_OBJECTS=("delete namespace test"); remove_test_objects; echo "left=${#E2E_TEST_OBJECTS[@]}" """)
+        self.assertEqual(result.stdout.splitlines()[-1:], ["left=0"], result.stderr)
+
+    def test_the_exit_knows_every_change(self):
+        """What is missing in e2e_restore_pending stays on the hub when nothing else has to go back."""
+        changes = ["E2E_TEST_OBJECTS=(test)", "E2E_VENDOR_OVERRIDE_CLUSTER=spoke", "E2E_CAPTURED_INCIDENT=unset"]
+        changes += [f"E2E_CAPTURED_{what}_SET=true" for what in
+                    ("FEATURES", "BINDING", "NS_PLACEMENT", "VIRT_PLACEMENT", "WL_PLACEMENT", "POD_PLACEMENT")]
+        changes += [f"E2E_PROFILE_{what}_PENDING=true" for what in ("NS", "VIRT", "WORKLOAD", "POD")]
+        self.assertEqual(self.out("if e2e_restore_pending; then echo without a change; fi\n" + "".join(
+            f"({change}; e2e_restore_pending) || echo '{change}'\n" for change in changes)), "")
 
     def test_the_settings_phase_10p_left(self):
         """Phase 10p holds its own copy of a ConfigMap. It goes back byte for byte, or it is printed:
-        when the phase runs alone there is no other copy."""
+        when the phase runs alone there is no other copy. The status of a run that was stopped stays."""
         blob = "cpuAggregator: [Max OverAll]\n"
         snapshot = json.dumps({"metadata": {"name": "rs-namespace-config", "uid": "u1"}, "data": {"prometheusRuleConfig": blob}})
-        for knob in ("", "fail_get_--raw", "fail_patch_configmap"):
-            with self.subTest(knob=knob):
+        for knob, ended, status in (("", 0, 0), ("", 130, 130), ("fail_get_--raw", 0, 1), ("fail_patch_configmap", 0, 1),
+                                    ("fail_patch_configmap", 130, 130)):
+            with self.subTest(knob=knob, ended=ended):
                 self.hub()
                 if knob:
                     self.flag(knob)
-                result = self.bash("E2E_PROFILE_NS_PENDING=true; E2E_PROFILE_NS_SNAPSHOT=$SNAPSHOT; e2e_on_exit", SNAPSHOT=snapshot)
+                result = self.bash("E2E_PROFILE_NS_PENDING=true; E2E_PROFILE_NS_SNAPSHOT=$SNAPSHOT; "
+                                   f"trap e2e_on_exit EXIT; exit {ended}", SNAPSHOT=snapshot)
                 log = ANSI.sub("", result.stdout + result.stderr)
-                self.assertEqual(result.returncode, 1 if knob else 0, log)
+                self.assertEqual(result.returncode, status, log)
                 self.assertEqual("Original prometheusRuleConfig of rs-namespace-config before phase 10p:\n"
                                  "      " + blob in log, bool(knob), log)
                 if knob:
@@ -1737,11 +1799,11 @@ class FeatureStateTests(FeatureHarness):
         self.assertIn("Original flags: namespace=true virtualization=true workload=true pod=false", text)
         self.assertEqual(text.count("Original flags:"), 1, text)
         self.assertIn("The vendor override is still on ManagedCluster spoke", text)
-        self.assertEqual({" ".join(c.split()[:2]) for c in self.calls()}, {"get --raw", "config use-context"})
+        self.assertEqual({" ".join(c.split()[:2]) for c in self.calls()}, {"get --raw"})
         # A run that changed nothing does not ask the hub at all.
         self.put("calls", "")
         self.assertNotIn("Restoring", self.out("e2e_on_exit"))
-        self.assertEqual([" ".join(c.split()[:2]) for c in self.calls()], ["config use-context"])
+        self.assertEqual(self.calls(), [])
 
     def test_rs_features_match(self):
         """Each feature has its ConfigMap and its rule on every cluster its placement selects, or neither."""
@@ -1886,8 +1948,8 @@ rs_rule_config_set() { echo "$2: $3"; }
 """
 
     def phase(self, name, off=(), old_crd=False, items=None, knob="", refuse="", first=":", data=None, annotation="", **env):
-        """Run one phase, after the commands in first, on an operator that takes 7 s. Returns its status,
-        its reason and the ConfigMaps it left; then the exit restore must bring back the whole hub."""
+        """Run one phase with run_phase, after the commands in first, on an operator that takes 7 s. Returns its
+        status, its reason and the ConfigMaps it left; then the exit restore must bring back the whole hub."""
         before = self.hub(off, old_crd, data, annotation)
         self.flag("mcoa")
         items = items or [managedcluster(HUB, name="the-hub"), managedcluster({"vendor": "AKS"}, name="aks"),
@@ -1898,7 +1960,9 @@ rs_rule_config_set() { echo "$2: $3"; }
         if refuse:
             self.put("refuse", refuse)
         result = self.bash(f"""trap e2e_on_exit EXIT
-            set +e; {first}; {name}; rc=$?; set -e
+            under_test() {{ {name}; }}
+            set +e; {first}; set -e; run_phase 0 "{name}" under_test
+            case "${{RESULT_STATUSES[0]}}" in PASS) rc=0 ;; SKIP) rc=2 ;; *) rc=1 ;; esac
             jq -c .cms "$FAKE/hub.json" > "$FAKE/left.json"; rm -f "${{FAKE:?}}"/fail_* "${{FAKE:?}}/refuse"
             echo "RC=$rc|$PHASE_FAIL_REASON|$PHASE_SKIP_REASON" > "$FAKE/result"
             """, OPERATOR_DELAY="7", TIMEOUT_E2E_RECONCILE="30", TIMEOUT_ROLLOUT="5", **env)
@@ -1910,11 +1974,14 @@ rs_rule_config_set() { echo "$2: $3"; }
             if not feature.get("namespaceBinding"):   # empty means not set
                 feature.pop("namespaceBinding", None)
         after["annotation"] = annotation   # the mode stays as the phase left it
-        if "testKey" in refuse:   # phase 7 could not remove it; MCOA ignores it
-            self.assertEqual(after["cms"]["rs-namespace-config"].pop("testKey"), "testValue")
         self.assertEqual(after, before)
         self.assertEqual(self.get("mcs.json")["items"], items)
+        self.assertEqual(self.created(), [])
         return (self.fake / "result").read_text().strip(), self.get("left.json")
+
+    def created(self):
+        """The namespaces and the legacy objects that are still on the hub."""
+        return sorted(p.name for name in ("namespace_*", "legacy") for p in self.fake.glob(name))
 
     def test_a_feature_that_was_off_does_not_fail_a_phase(self):
         """Each phase turns on what it needs and waits for it, and the run turns it off again."""
@@ -1946,31 +2013,81 @@ rs_rule_config_set() { echo "$2: $3"; }
                 self.assertEqual(result, "RC=0||", self.log)
                 self.assertEqual(left, {cm: self.TUNED for cm in (self.CMS[:2] if old_crd else self.CMS)})
 
-    def test_a_refused_change_fails_the_phase(self):
+    def test_the_exit_removes_a_test_object_without_a_setting_to_put_back(self):
+        self.hub()
+        result = self.bash("""$KUBE_CLI create namespace rs-binding-test; ls "$FAKE"
+            E2E_TEST_OBJECTS=("delete namespace rs-binding-test --ignore-not-found"); e2e_on_exit""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("namespace_rs-binding-test", result.stdout)
+        self.assertEqual(self.created(), [])
+
+    def test_an_interrupted_phase_leaves_no_test_object(self):
+        """Ctrl-C while the hub creates it: run_phase does not get to remove it, so the exit does."""
+        items = [managedcluster(HUB, name="the-hub"), managedcluster(OCP, name="spoke")]
+        for name, release, write in (
+                ("phase_0a", "5.0", "apply -f -"), ("phase_2e", "2.17", "create namespace rs-binding-test"),
+                ("phase_7", "5.0", '"testKey": "testValue"'), ("phase_8", "5.0", "rs-e2e-filter=selected"),
+                ("phase_8", "5.0", "rs-e2e-filter: selected"), ("phase_9e", "5.0", "create namespace rs-binding-test")):
+            with self.subTest(phase=name, write=write):
+                before = self.hub(old_crd=True)
+                self.flag("mcoa")
+                self.put("mcs.json", {"items": items})
+                result = self.bash(f"""interrupted_kube() {{
+                        local rc=0
+                        hub_kube "$@" || rc=$?
+                        [[ "$*" != *"$WRITE"* ]] || {{ : > "$FAKE/interrupted"; kill -INT $$; }}
+                        return $rc
+                    }}
+                    KUBE_CLI=interrupted_kube
+                    trap e2e_on_exit EXIT; trap 'exit 130' INT
+                    run_phase 0 {name} {name}""", WRITE=write, RS_RELEASE=release, OPERATOR_DELAY="7", TIMEOUT_E2E_RECONCILE="30")
+                log = ANSI.sub("", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 130, log)
+                (self.fake / "interrupted").unlink()   # it exists, so the phase came to the write
+                self.assertNotIn("[ERROR]", log)
+                self.assertEqual(self.created(), [])
+                self.assertEqual(self.get("mcs.json")["items"], items)
+                self.assertEqual(self.get("hub.json")["cms"], before["cms"])
+                self.assertEqual({f.get("namespaceBinding", "") for f in self.get("hub.json")["analytics"].values()}, {""})
+
+    BASELINE = "Could not enable the right-sizing baseline"
+
+    def refused(self, *rows):
         """A phase that could not change the hub must not judge what the change did."""
-        baseline = "Could not enable the right-sizing baseline"
+        for name, how, reason in rows:
+            with self.subTest(phase=name, how=how):
+                self.assertEqual(self.phase(name, **how)[0], f"RC=1|{reason}|", self.log)
+
+    def test_a_refused_change_fails_phases_1_to_8(self):
         # The one read of phase 8 that only it makes.
         unreadable = 'ensure_rs_baseline() { patch_rs_baseline; : > "$FAKE/fail_get_configmap_rs-namespace-config"; }'
-        for name, how, reason in (
-                ("phase_1", {"knob": "fail_patch_mco"}, baseline),
-                ("phase_6", {"knob": "fail_patch_mco"}, baseline),
+        self.refused(
+                ("phase_1", {"knob": "fail_patch_mco"}, self.BASELINE),
+                ("phase_6", {"knob": "fail_patch_mco"}, self.BASELINE),
                 ("phase_7", {"knob": "fail_patch_configmap"}, "Could not update rs-namespace-config"),
-                ("phase_7", {"refuse": '"testKey": null'}, "Could not remove testKey from rs-namespace-config"),
+                ("phase_7", {"refuse": '"testKey":null'}, "A test object could not be removed"),
                 ("phase_8", {"first": unreadable}, "Could not read the placementConfiguration of rs-namespace-config"),
                 ("phase_8", {"knob": "fail_patch_configmap"}, "Could not apply the placement filter to rs-namespace-config"),
                 ("phase_8", {"refuse": "numberOfClusters"}, "2 assertion(s) failed"),   # to put the original back
                 ("phase_8", {"knob": "fail_label_managedcluster"}, "Could not label ManagedCluster spoke"),
-                ("phase_8", {"knob": "fail_get_managedcluster"}, "Could not list the ManagedClusters"),
+                ("phase_8", {"refuse": "rs-e2e-filter- "}, "A test object could not be removed"),
+                ("phase_8", {"knob": "fail_get_managedcluster"}, "Could not list the ManagedClusters"))
+
+    def test_a_refused_change_fails_phases_9_and_10(self):
+        gate = "rs_eval_interval_gate() { return 0; }"
+        self.refused(
                 ("phase_9a", {"knob": "fail_patch_mco"}, "Could not disable namespace right-sizing"),
-                ("phase_9d", {"knob": "fail_patch_mco"}, baseline),
-                ("phase_9e", {"knob": "fail_patch_mco"}, baseline),
+                ("phase_9c", {"refuse": '"enabled":false'}, "Could not disable right-sizing features"),
+                ("phase_9d", {"knob": "fail_patch_mco"}, self.BASELINE),
+                ("phase_9e", {"knob": "fail_patch_mco"}, self.BASELINE),
+                ("phase_9e", {"refuse": "^delete namespace"}, "A test object could not be removed"),
                 ("phase_9e", {"refuse": "namespaceBinding"}, "Could not change namespaceBinding"),
                 ("phase_9e", {"refuse": 'namespaceBinding": ""'}, "1 assertion(s) failed during MCOA namespaceBinding change"),
-                ("phase_10a", {"knob": "fail_patch_mco"}, baseline),
-                ("phase_10a", {"refuse": "recommendationPercentage: 120"}, "Could not update rs-namespace-config")):
-            with self.subTest(phase=name, how=how):
-                self.assertEqual(self.phase(name, **how)[0], f"RC=1|{reason}|", self.log)
-                self.assert_no_test_namespace_left()
+                ("phase_10a", {"knob": "fail_patch_mco"}, self.BASELINE),
+                ("phase_10a", {"refuse": "recommendationPercentage: 120"}, "Could not update rs-namespace-config"),
+                ("phase_10d", {"first": gate, "refuse": '"enabled":false'}, "Could not disable namespace right-sizing"),
+                ("phase_10d", {"first": gate, "refuse": r'"namespaceRightSizingRecommendation":\{"enabled":true'},
+                 "Could not re-enable namespace right-sizing"))
 
     def test_a_refused_restore_is_named(self):
         """The reason of the phase only counts it. An [ERROR] line says what was not put back."""
@@ -1990,16 +2107,12 @@ rs_rule_config_set() { echo "$2: $3"; }
                 for text in texts:
                     self.assertEqual(self.log.count("[ERROR] " + text), 1, self.log)
 
-    def assert_no_test_namespace_left(self):
-        created = [c.split()[2] for c in self.calls() if c.startswith("create namespace")]
-        deleted = [c.split()[2] for c in self.calls() if c.startswith("delete namespace")]
-        self.assertEqual(created, deleted)
-
     def test_a_refused_change_fails_a_phase_of_217(self):
         to_mco, to_mcoa = "Failed to switch to MCO mode", "Failed to switch to MCOA mode"
         for name, annotation, refuse, reason in (
                 ("FORCE_MODE=mcoa; phase_1", "", "capable=true", "Failed to switch to mcoa mode"),
-                ("phase_2a", "true", "capable-", to_mco), ("phase_2e", "", "namespaceBinding", "Could not change namespaceBinding"),
+                ("phase_2a", "true", "capable-", to_mco), ("phase_2c", "", '"enabled":false', "Could not disable right-sizing features"),
+                ("phase_2e", "", "namespaceBinding", "Could not change namespaceBinding"),
                 ("phase_2e", "", 'namespaceBinding": ""', "7 assertion(s) failed during namespaceBinding change"),
                 ("phase_5", "", "capable=true", to_mcoa), ("phase_6", "", "capable=true", to_mcoa),
                 ("phase_11", "true", "capable-", to_mco), ("phase_12", "", "capable=v99", "Could not set the annotation to v99"),
@@ -2008,7 +2121,6 @@ rs_rule_config_set() { echo "$2: $3"; }
             with self.subTest(phase=name, refuse=refuse):
                 result, _ = self.phase(name, old_crd=True, annotation=annotation, refuse=refuse, RS_RELEASE="2.17")
                 self.assertEqual(result, f"RC=1|{reason}|", self.log)
-                self.assert_no_test_namespace_left()
 
     def test_phase_8_labels_an_openshift_spoke_only(self):
         """The hub is the cluster labelled local-cluster=true, whatever its name is. The
@@ -2198,6 +2310,21 @@ class RunPhaseTests(Harness):
             "pass=1 fail=1 skip=2",
         ])
         self.assertEqual(self.calls(), ["ran a", "ran b"])
+
+    def test_a_phase_removes_the_test_objects_it_added(self):
+        """One that could not be removed stays noted for the exit. It fails its own phase, and no later one."""
+        script = (
+            'remover() { echo "$*" >> "$FAKE/calls"; [[ "$*" != *stuck* ]] || { echo "Error: refused" >&2; return 1; }; }\n'
+            'KUBE_CLI=remover; SELECTED_PHASES=9\n'
+            'phase_a() { E2E_TEST_OBJECTS+=("delete namespace stuck" "delete namespace one"); }\n'
+            'phase_b() { :; }\n'
+            'phase_c() { E2E_TEST_OBJECTS+=("delete namespace two"); }\n'
+            'run_phase "9a" "A" phase_a; run_phase "9b" "B" phase_b; run_phase "9c" "C" phase_c\n'
+            'for i in "${!RESULT_IDS[@]}"; do echo "${RESULT_IDS[$i]}|${RESULT_STATUSES[$i]}|${RESULT_NOTES[$i]}"; done\n'
+            'printf "left: %s\\n" "${E2E_TEST_OBJECTS[@]}"\n')
+        self.assertEqual(self.out(script).splitlines()[-4:], [
+            "9a|FAIL|A test object could not be removed", "9b|PASS|", "9c|PASS|", "left: delete namespace stuck"])
+        self.assertEqual(self.calls(), ["delete namespace stuck", "delete namespace one", "delete namespace two"])
 
 
 class PhaseTests(Harness):

@@ -114,13 +114,23 @@ wait_with_message() {
 # (safe in pipes): a list read with -o json prints an empty list before it fails, and
 # the caller would get two JSON documents. So a long command such as rollout status
 # shows no progress while it runs.
+# A command with "-f -" gets the same stdin on every try: the first try uses it up.
+# Returns: the code of the last try; 1 also when mktemp fails.
 kube_retry() {
-    local max_retries=3 attempt=0 rc=0 out=""
+    local max_retries=3 attempt=0 rc=0 out="" reads_stdin=false input=""
     local stderr_file
     stderr_file=$(mktemp) || return 1
+    if [[ " $* " == *" -f - "* ]]; then
+        reads_stdin=true
+        input=$(cat)
+    fi
     while true; do
         rc=0
-        out=$("$@" 2>"$stderr_file") || rc=$?
+        if [[ "$reads_stdin" == "true" ]]; then
+            out=$("$@" 2>"$stderr_file" <<< "$input") || rc=$?
+        else
+            out=$("$@" 2>"$stderr_file") || rc=$?
+        fi
         if [[ $rc -ne 0 ]] && grep -qE 'connection lost|request canceled|Client\.Timeout|connection refused|was refused|TLS handshake timeout|unexpected EOF|server unavailable|transport is closing|connection reset|context deadline exceeded' "$stderr_file" 2>/dev/null; then
             attempt=$((attempt + 1))
             if [[ $attempt -le $max_retries ]]; then
@@ -138,7 +148,8 @@ kube_retry() {
 }
 
 # Check if a resource exists. A failed read counts as "does not exist", so before a
-# write or a delete ask not_resource_exists instead.
+# write or a delete ask not_resource_exists instead, and before telling the user that
+# something is missing ask resource_state.
 # Args: type, name, optional namespace.
 # Returns: 0 it exists; non-zero it does not, or the read failed.
 resource_exists() {
@@ -150,20 +161,27 @@ resource_exists() {
     fi
 }
 
-# Whether a resource does not exist: the read worked and found nothing. A type
-# without a CRD has no resources either (Policy, when ACM runs without GRC). Not
-# `! resource_exists`, which would take a failed read for "does not exist".
-# Args: type, name, optional namespace.
-# Returns: 0 it does not exist; 1 it exists, or the read failed.
-not_resource_exists() {
+# Whether a resource is there, with a failed read as an answer of its own.
+# Args: type, name (-A: any object of the type), optional namespace.
+# Stdout: present; absent (the read worked and found nothing, or the type has no CRD, as
+#   Policy when ACM runs without GRC); or unreadable.
+resource_state() {
     local out
     if out=$(kube_retry $KUBE_CLI get "$1" "$2" ${3:+-n "$3"} --ignore-not-found -o name \
             --request-timeout=15s 2>/dev/null); then
-        [[ -z "$out" ]]
-    else
-        out=$($KUBE_CLI get "$1" "$2" ${3:+-n "$3"} --request-timeout=15s 2>&1 >/dev/null) || true
-        [[ "$out" == *"doesn't have a resource type"* ]]
+        if [[ -n "$out" ]]; then echo "present"; else echo "absent"; fi
+        return 0
     fi
+    out=$($KUBE_CLI get "$1" "$2" ${3:+-n "$3"} --request-timeout=15s 2>&1 >/dev/null) || true
+    if [[ "$out" == *"doesn't have a resource type"* ]]; then echo "absent"; else echo "unreadable"; fi
+}
+
+# Whether a resource does not exist (resource_state says absent). Not `! resource_exists`,
+# which would take a failed read for "does not exist".
+# Args: type, name, optional namespace.
+# Returns: 0 it does not exist; 1 it exists, or the read failed.
+not_resource_exists() {
+    [[ "$(resource_state "$@")" == "absent" ]]
 }
 
 # managed_cluster_rows prints one line per ManagedCluster for the status commands: name,
@@ -225,6 +243,9 @@ MCOA_MW_PATTERN="addon-multicluster-observability-addon-deploy"
 OBS_NAMESPACE="open-cluster-management-observability"
 ACM_NAMESPACE="open-cluster-management"
 GLOBAL_SET_NAMESPACE="open-cluster-management-global-set"
+# Where the Cluster Observability Operator (COO) can live: MCOA installs it in the first
+# namespace, an older or manual install can be in the second.
+COO_NAMESPACES="openshift-cluster-observability-operator openshift-operators"
 RS_ANNOTATION="observability.open-cluster-management.io/right-sizing-capable"
 ANALYTICS_NAMESPACE="observability-analytics"
 
@@ -359,18 +380,18 @@ patch_mco_analytics_flags() {
 # detect_acm_namespace — finds the MCH namespace dynamically.
 # Users can install MCH in any namespace (e.g., "ocm" instead of "open-cluster-management").
 # Must be called after switch_context to hub (so it queries the hub, not whatever was active).
+# ACM_NAMESPACE keeps its default without an MCH, and when they cannot be listed.
 detect_acm_namespace() {
-    local namespaces count ns
-    namespaces=$($KUBE_CLI get mch -A --no-headers \
+    local namespaces count
+    namespaces=$(kube_retry $KUBE_CLI get mch -A --no-headers \
         -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' \
-        --request-timeout=10s 2>/dev/null || echo "")
+        --request-timeout=10s 2>/dev/null) || namespaces=""
     [[ -z "$namespaces" ]] && return
+    ACM_NAMESPACE="${namespaces%%$'\n'*}"
     count=$(echo "$namespaces" | wc -l | tr -d ' ')
     if [[ "$count" -gt 1 ]]; then
-        log_warn "Multiple MCH CRs found ($count); using first. Set ACM_NAMESPACE to override." >&2
+        log_warn "Multiple MCH CRs found ($count); using the one in the namespace $ACM_NAMESPACE" >&2
     fi
-    ns=$(echo "$namespaces" | head -1)
-    [[ -n "$ns" ]] && ACM_NAMESPACE="$ns"
 }
 
 # RS_RELEASE: set by --release flag, inherited from parent via export, or auto-detected.
@@ -382,13 +403,15 @@ RS_MCH_VERSION="${RS_MCH_VERSION:-}"
 
 # detect_release — sets RS_RELEASE from MCH status.currentVersion, and
 # RS_MCH_VERSION to that exact version (release_at_least compares it).
-# Any 5.x MCH maps to RS_RELEASE=5.0; an unrecognized version defaults to 2.17
-# with a warning.
+# Any 5.x MCH maps to RS_RELEASE=5.0; an unrecognized version, or no MCH, defaults to
+# 2.17 with a warning.
 # Short-circuits if RS_RELEASE already set (--release flag or parent export wins):
 # RS_MCH_VERSION is then empty, and an unrecognized RS_RELEASE exits 1.
+# Returns: 0 set; 1 the MCH could not be read (logged, nothing set). With 2.17 instead,
+#   the tools would take an ACM 5.x hub for one in MCO mode.
 # Exports RS_RELEASE and RS_MCH_VERSION so subprocess calls (setup-observability,
 # rs-mode-switch) inherit.
-# Must be called after init_acm_tools() (needs $KUBE_CLI and $ACM_NAMESPACE).
+# Must be called after init_acm_tools() (needs $KUBE_CLI).
 detect_release() {
     # An explicit --release is intentionally only a coarse behaviour token.
     # There is no exact MCH version to compare in this path.
@@ -401,8 +424,14 @@ detect_release() {
         export RS_RELEASE RS_MCH_VERSION; return
     fi
     local version major minor
-    version=$(get_resource_field mch multiclusterhub "$ACM_NAMESPACE" \
-        '{.status.currentVersion}' 2>/dev/null || echo "")
+    # In every namespace: ACM_NAMESPACE is a guess when detect_acm_namespace could not list them.
+    if ! version=$(kube_retry $KUBE_CLI get mch -A \
+            -o jsonpath='{range .items[*]}{.status.currentVersion}{"\n"}{end}' \
+            --request-timeout=15s 2>/dev/null) && ! not_resource_exists mch -A; then
+        log_error "Could not read the MultiClusterHub, so the ACM release is not known. Try again, or set RS_RELEASE to 2.16, 2.17, 5.0 or 5.1"
+        return 1
+    fi
+    version="${version%%$'\n'*}"
     RS_MCH_VERSION="$version"
     major=$(echo "$version" | cut -d. -f1)
     minor=$(echo "$version" | cut -d. -f2)
@@ -754,7 +783,8 @@ rs_profile_feature_state() {
 # Retries a transient API error the way mcoa_rs_snapshot_retry does.
 # Args: none.
 # Stdout: a ManifestWork List containing only the profile PrometheusRules.
-# Returns: 0 printed; 1 every attempt failed. Does not change the current context.
+# Returns: 0 printed; 1 every attempt failed, or it could not be printed. Does not change
+#   the current context.
 rs_profile_manifestworks_json() {
     local attempt=1 works rules='[]' cm rule filtered
     while IFS= read -r cm; do
@@ -770,8 +800,10 @@ rs_profile_manifestworks_json() {
                      spec:{workload:{manifests:[.spec.workload.manifests[]? |
                         select(.kind == "PrometheusRule" and ((.metadata.name // "") as $name | $rules | index($name)))]}}}]}
             ' <<< "$works"); then
-                printf '%s\n' "$filtered"
-                return 0
+                # Not printf: bash 3.2 stops one that waits on a full pipe when a child
+                # nobody waits for ends, and the < <(...) above is one.
+                cat <<< "$filtered"
+                return
             fi
         fi
         [[ "$attempt" -ge 3 ]] && return 1
@@ -917,15 +949,55 @@ release_is_216() { [[ "$RS_RELEASE" == "2.16" ]]; }
 
 # Print the right-sizing mode: "mcoa" on 5.x, "mco" on 2.16; on 2.17 "mcoa" when
 # the MCO CR has the right-sizing-capable annotation, else "mco".
+# Args: [the CR from mco_cr_json; without it, it is read here].
 # Returns: 0; 1 the MCO CR could not be read (the error of oc goes to stderr, no
 #   mode is printed).
 get_current_mode() {
     if release_is_5x;  then echo "mcoa"; return; fi
     if release_is_216; then echo "mco";  return; fi
     local annotation
-    annotation=$(kube_retry $KUBE_CLI get mco "$MCO_NAME" --request-timeout=15s \
-        -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}") || return 1
+    if [[ $# -gt 0 ]]; then
+        annotation=$(mco_cr_field "$1" ".metadata.annotations[\"$RS_ANNOTATION\"]")
+    else
+        annotation=$(kube_retry $KUBE_CLI get mco "$MCO_NAME" --request-timeout=15s \
+            -o jsonpath="{.metadata.annotations.${RS_ANNOTATION//./\\.}}") || return 1
+    fi
     if [[ -n "$annotation" ]]; then echo "mcoa"; else echo "mco"; fi
+}
+
+# Print the MCO CR as JSON.
+# Stdout: the object; nothing when it does not exist (also when its CRD does not).
+# Returns: 0 read, or it does not exist; non-zero the read failed.
+mco_cr_json() {
+    kube_retry $KUBE_CLI get mco "$MCO_NAME" -o json --ignore-not-found --request-timeout=15s 2>/dev/null ||
+        not_resource_exists mco "$MCO_NAME"
+}
+
+# One field of the MCO CR, so that one read answers every question about it.
+# Args: the CR from mco_cr_json (may be empty), jq path of the field.
+# Stdout: the value; nothing when the field is not set.
+mco_cr_field() {
+    jq -r "$2 | if . == null then empty else . end" <<< "${1:-null}"
+}
+
+# The namespace of the Policy, Placement and PlacementBinding of one right-sizing feature
+# in MCO mode: its namespaceBinding, or GLOBAL_SET_NAMESPACE when that is not set.
+# Args: the CR from mco_cr_json (may be empty), the feature's ConfigMap name.
+# Stdout: the namespace.
+rs_policy_namespace() {
+    local ns
+    ns=$(mco_cr_field "$1" ".spec.capabilities.platform.analytics.$(rs_profile_feature_name "$2").namespaceBinding")
+    echo "${ns:-$GLOBAL_SET_NAMESPACE}"
+}
+
+# The right-sizing flags of the MCO CR.
+# Args: the CR from mco_cr_json (may be empty).
+# Stdout: namespace|virtualization|workload|pod, each true, false or unset.
+mco_rs_flags() {
+    jq -r '.spec.capabilities.platform.analytics |
+        [.namespaceRightSizingRecommendation, .virtualizationRightSizingRecommendation,
+         .workloadRightSizingRecommendation, .podRightSizingRecommendation] |
+        map(.enabled | if . == null then "unset" else tostring end) | join("|")' <<< "${1:-null}"
 }
 
 # Print the AddOnDeploymentConfig of the MCOA addon as JSON.
@@ -968,9 +1040,10 @@ def is_openshift:
 '
 
 # Every ManagedCluster as MCOA sees its vendor, with any vendor override on it.
-# Stdout: a JSON array of {name, openshift, override, trigger}: override is the
-#   mcoa-override-vendor annotation (null when absent or empty: MCOA ignores an
-#   empty one) and trigger the rs-e2e-vendor-trigger label (null when absent).
+# Stdout: a JSON array of {name, openshift, override, trigger, deleting}: override is
+#   the mcoa-override-vendor annotation (null when absent or empty: MCOA ignores an
+#   empty one), trigger the rs-e2e-vendor-trigger label (null when absent), and
+#   deleting whether the cluster is being deleted (see mc_deleting_names).
 # Returns: 0 read; 1 the read or jq failed (nothing printed). A failed read must
 #   not look like an empty fleet, or every 0-rule cluster would pass as expected.
 mc_vendor_json() {
@@ -988,9 +1061,10 @@ mc_vendor_json_from() {
         [.items[] |
          {name: .metadata.name, labels: (.metadata.labels // {}),
           annotations: (.metadata.annotations // {}),
-          claims: (.status.clusterClaims // [])} |
+          claims: (.status.clusterClaims // []),
+          deleting: (.metadata.deletionTimestamp != null)} |
          {name, openshift: is_openshift, trigger: .labels[$l],
-          override: (.annotations[$a] | if . == "" then null else . end)}]
+          override: (.annotations[$a] | if . == "" then null else . end), deleting}]
     ' <<< "$1" 2>/dev/null) || return 1
     [[ -n "$out" ]] || return 1
     printf '%s\n' "$out"
@@ -1005,6 +1079,21 @@ mc_vendor_of() {
     vendor=$(jq -r --arg n "$2" 'first(.[] | select(.name == $n) |
         if .openshift then "openshift" else "non-openshift" end) // "unknown"' <<< "$1" 2>/dev/null) || vendor=""
     echo "${vendor:-unknown}"
+}
+
+# The clusters in an mc_vendor_json result that are being deleted. The add-ons of such a
+# cluster go before its ManagedCluster does, so a ManifestWork or a rule that is missing
+# there is no fault. The status tools name these clusters and check the others.
+# Args: the mc_vendor_json output (may be empty).
+# Stdout: the names, such as "a, b"; nothing when there is none.
+mc_deleting_names() {
+    jq -r '[.[] | select(.deleting) | .name] | join(", ")' <<< "$1"
+}
+
+# An mc_vendor_json result without the clusters that are being deleted.
+# Args and stdout: an mc_vendor_json output (empty stays empty).
+mc_not_deleting() {
+    jq -c 'map(select(.deleting | not))' <<< "$1"
 }
 
 # The vendor overrides in an mc_vendor_json result, one line per cluster that
@@ -1107,10 +1196,40 @@ mc_to_context() {
     esac
 }
 
+# The ClusterServiceVersion of the Cluster Observability Operator, in COO_NAMESPACES.
+# Stdout: its name and phase, such as "cluster-observability-operator.v1.2.3 Succeeded".
+# Returns: 0 found; 1 not found (also when the cluster has no ClusterServiceVersion type);
+#   2 not found, but a namespace could not be read.
+coo_csv() {
+    local ns out csv rc=1
+    for ns in $COO_NAMESPACES; do
+        out=$(kube_retry $KUBE_CLI get csv -n "$ns" --no-headers --request-timeout=10s 2>&1) ||
+            [[ "$out" == *"doesn't have a resource type"* ]] || rc=2
+        csv=$(awk '!n && $1 ~ /^cluster-observability-operator/ {print $1, $NF; n = 1}' <<< "$out")
+        [[ -z "$csv" ]] || { echo "$csv"; return 0; }
+    done
+    return "$rc"
+}
+
 # Check if Cluster Observability Operator (COO) is installed.
+# Returns: as coo_csv.
 check_coo_installed() {
-    $KUBE_CLI get csv -n openshift-operators --no-headers 2>/dev/null | \
-        awk '{print $1}' | grep "^cluster-observability-operator" >/dev/null 2>&1
+    coo_csv >/dev/null
+}
+
+# The Perses pod (perses-0, not perses-operator-...), in whichever of COO_NAMESPACES it runs.
+# The namespace of coo_csv does not tell: OLM copies a ClusterServiceVersion into others.
+# Args: [more arguments for oc get pods; the pod name must stay the first column].
+# Stdout: its line; nothing when there is none.
+# Returns: 0 found, or there is none; 1 not found, but a namespace could not be read.
+perses_pod() {
+    local ns out pod rc=0
+    for ns in $COO_NAMESPACES; do
+        out=$(kube_retry $KUBE_CLI get pods -n "$ns" --no-headers --request-timeout=10s "$@" 2>/dev/null) || rc=1
+        pod=$(awk '!n && $1 ~ /^perses-[0-9]+$/ {print; n = 1}' <<< "$out")
+        [[ -z "$pod" ]] || { echo "$pod"; return 0; }
+    done
+    return "$rc"
 }
 
 # --- Version-cycle helpers (OBSINTA-1606 T1/T3/T6/T7) -------------------------

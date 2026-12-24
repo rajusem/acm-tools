@@ -246,7 +246,7 @@ When a phase fails, use the `PHASE_FAIL_REASON` in the output to guide diagnosis
 
 | Fail reason | Root cause | Diagnosis |
 |-------------|-----------|-----------|
-| `Policy already exists, or could not be read` | Stale Policy from previous test run, or a failed API read | When the Policy is there, delete it manually in `open-cluster-management-global-set` |
+| `Policy already exists, or could not be read` | Stale Policy from previous test run, or a failed API read | When the Policy is there, delete it manually in `open-cluster-management-global-set` (or the `namespaceBinding` of its feature) |
 | `N assertion(s) failed for the ConfigMap change in MCO mode` | Phase 4 — the `[ERROR]` lines above it name the failed checks. A Policy without `(120/100)`: MCO didn't regenerate it after the ConfigMap update | Read ConfigMap data directly (`oc get cm rs-namespace-config -n open-cluster-management-observability -o yaml`) — if data is corrupted/invalid, fix the ConfigMap first. Otherwise check MCO operator logs, restart if needed |
 | `N assertion(s) failed for the ConfigMap change in MCOA mode` | Phase 10a — the `[ERROR]` lines above it name the failed checks. A rule without the new percentage: MCOA didn't regenerate the ManifestWork | Check MCOA logs and MCA specHash |
 | `N assertion(s) failed in MCO mode with incident detection on` | Phase 4a — the `[ERROR]` lines above it name the failed checks. RS PrometheusRules or dashboards that exist: MCOA created them although `rightSizingDelegated=false` | Then it is a code bug — delegation guard not working |
@@ -280,4 +280,5 @@ oc get manifestwork -n local-cluster --no-headers
 - `--build` requires `podman`/`docker` and registry access. Always builds with `--platform linux/amd64` and `--no-cache`.
 - Destructive phases (13, 14, 15) prompt for confirmation unless `--yes` is passed.
 - If any phase fails, the script continues with remaining phases and reports all results in the summary.
-- On exit, also after Ctrl-C, the script restores the kubeconfig context and the right-sizing settings it changed (flags, `namespaceBinding`, `incidentDetection`, `prometheusRuleConfig`, `placementConfiguration`). What it cannot put back it prints, and it then exits non-zero; a run that ends without an MCO CR (phases 13 and 14 delete it) prints the flags and the ConfigMaps it had, but keeps the exit status of the tests.
+- The script works with a current context of its own (a temporary kubeconfig file) and does not change yours.
+- On exit, also after Ctrl-C, the script restores the right-sizing settings it changed (flags, `namespaceBinding`, `incidentDetection`, `prometheusRuleConfig`, `placementConfiguration`), and removes the test objects of an interrupted phase from the hub. The mode stays as the last phase left it, and the workloads of phases 17 and 18 stay on the spokes until phase 22. What it cannot put back or remove it prints, and it then exits non-zero; a run that ends without an MCO CR (phases 13 and 14 delete it) prints the flags and the ConfigMaps it had, but keeps the exit status of the tests.

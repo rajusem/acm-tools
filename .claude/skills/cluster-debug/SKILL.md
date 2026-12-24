@@ -357,11 +357,12 @@ MCH uses `imagePullPolicy: IfNotPresent` — always increment the image tag when
 If Perses dashboards are not appearing or COO is not installed:
 
 ```bash
-# Check COO operator CSV (installed via OLM in openshift-operators)
-oc --context=hub get csv -n openshift-operators --no-headers 2>/dev/null | grep cluster-observability-operator
-
-# Check COO pods (run in their own namespace)
-oc --context=hub get pods -n openshift-cluster-observability-operator --no-headers 2>/dev/null
+# Check COO operator CSV and pods (MCOA installs COO in the first namespace; an older or manual
+# install can be in the second). OLM copies the CSV, so the pods tell where COO runs.
+for ns in openshift-cluster-observability-operator openshift-operators; do
+  oc --context=hub get csv -n "$ns" --no-headers 2>/dev/null | grep cluster-observability-operator
+  oc --context=hub get pods -n "$ns" --no-headers 2>/dev/null
+done
 
 # Check UIPlugin
 oc --context=hub get uiplugin monitoring --no-headers 2>/dev/null

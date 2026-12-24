@@ -183,6 +183,8 @@ check_node_health() {
     fi
 }
 
+# Check that the pods in the ACM namespace run, and when they do, the phase of the ACM
+# operator. ClusterServiceVersions that could not be read are a WARN, not "not found".
 check_operator_health() {
     local bad_pods
     bad_pods=$($KUBE_CLI get pods -n "$ACM_NAMESPACE" --no-headers \
@@ -195,8 +197,11 @@ check_operator_health() {
             "Investigate: oc get pods -n $ACM_NAMESPACE | grep -v Running"
     else
         local csv
-        csv=$($KUBE_CLI get csv -n "$ACM_NAMESPACE" --no-headers \
-            --request-timeout=10s 2>/dev/null | grep 'advanced-cluster-management' | head -1 || echo "")
+        if ! csv=$(kube_retry $KUBE_CLI get csv -n "$ACM_NAMESPACE" --no-headers --request-timeout=10s 2>/dev/null); then
+            add_issue "WARN" "ACM operator CSV: could not be read" "Check: oc get csv -n $ACM_NAMESPACE"
+            return
+        fi
+        csv=$(awk '/advanced-cluster-management/ {print; exit}' <<< "$csv")
         if [[ -z "$csv" ]]; then
             add_issue "FAIL" "ACM operator CSV not found" \
                 "Install ACM: bin/install-custom-acm"
@@ -272,29 +277,31 @@ check_image_override() {
 # Section 2: Observability Pipeline
 # =============================================================================
 
+# Check that the MCO CR is there and Ready.
+# Globals: sets MCO_READY; the right-sizing checks need "true".
 check_mco_conditions() {
-    if ! resource_exists mco "$MCO_NAME" 2>/dev/null; then
+    local mco
+    MCO_READY="false"
+    if ! mco=$(mco_cr_json); then
+        add_issue "FAIL" "MCO: could not read the MCO CR" \
+            "Check the hub API and your access, then run cluster-diagnose again:
+         oc get mco $MCO_NAME"
+        return
+    fi
+    if [[ -z "$mco" ]]; then
         add_issue "FAIL" "MCO CR not found" \
             "Install observability: bin/setup-observability install"
-        MCO_READY="false"
         return
     fi
 
-    local ready
-    ready=$(get_resource_field mco "$MCO_NAME" "" \
-        '{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-
-    if [[ "$ready" == "True" ]]; then
+    if [[ "$(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Ready").status')" == "True" ]]; then
         MCO_READY="true"
         record_pass "MCO: Ready"
     else
-        MCO_READY="false"
         local reason message
-        reason=$(get_resource_field mco "$MCO_NAME" "" \
-            '{.status.conditions[?(@.type=="Failed")].reason}' 2>/dev/null || echo "unknown")
-        message=$(get_resource_field mco "$MCO_NAME" "" \
-            '{.status.conditions[?(@.type=="Failed")].message}' 2>/dev/null || echo "")
-        add_issue "FAIL" "MCO: $reason — $message" \
+        reason=$(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Failed").reason')
+        message=$(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Failed").message')
+        add_issue "FAIL" "MCO: ${reason:-not Ready} — $message" \
             "Check: oc get mco observability -o jsonpath='{.status.conditions}' | python3 -m json.tool"
     fi
 }
@@ -358,10 +365,19 @@ check_thanos_health() {
     fi
 }
 
+# Check that no ManifestWork hangs in its deletion. The ManifestWorks of a ManagedCluster
+# that is being deleted are left out. A failed read is a WARN of its own, next to the
+# stuck ones found before it.
 check_stuck_manifestworks() {
-    local mc_list stuck_count=0
-    mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
-        --request-timeout=10s 2>/dev/null || echo "")
+    local mc mc_list works stuck stuck_count=0 unreadable="" not_read=""
+    if ! mc_list=$(kube_retry $KUBE_CLI get managedcluster \
+            -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' \
+            --request-timeout=10s 2>/dev/null); then
+        add_issue "WARN" "Stuck ManifestWorks: could not read the ManagedClusters" "Check: oc get managedcluster"
+        return
+    fi
+    # Not those of a ManagedCluster that is being deleted: they are deleted with it.
+    mc_list=$(awk 'NF == 1 {print $1}' <<< "$mc_list")
 
     if [[ -z "$mc_list" ]]; then
         record_skip "Stuck ManifestWorks: no managed clusters" ""
@@ -369,18 +385,30 @@ check_stuck_manifestworks() {
     fi
 
     for mc in $mc_list; do
-        local stuck
-        stuck=$($KUBE_CLI get manifestwork -n "$mc" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}' \
-            --request-timeout=10s 2>/dev/null | grep -v "^$" | awk -F'\t' '$2!=""' | wc -l | tr -d ' ')
-        if [[ "$stuck" -gt 0 ]]; then
-            ((stuck_count += stuck)) || true
+        # After one failed read the others are named, not read: on a sick hub each read
+        # can take a minute.
+        if [[ -n "$unreadable" ]]; then
+            not_read+="${not_read:+, }$mc"
+            continue
         fi
+        if ! works=$(kube_retry $KUBE_CLI get manifestwork -n "$mc" \
+                -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' \
+                --request-timeout=10s 2>/dev/null); then
+            unreadable="$mc"
+            continue
+        fi
+        stuck=$(awk 'NF == 2 {n++} END {print n + 0}' <<< "$works")
+        ((stuck_count += stuck)) || true
     done
 
     if [[ $stuck_count -gt 0 ]]; then
         add_issue "WARN" "Stuck ManifestWorks: $stuck_count across managed clusters" \
             "bin/setup-observability install --force-cleanup-mw"
-    else
+    fi
+    if [[ -n "$unreadable" ]]; then
+        add_issue "WARN" "Stuck ManifestWorks: could not read those of $unreadable${not_read:+ (not read after that: $not_read)}" \
+            "Check: oc get manifestwork -n $unreadable"
+    elif [[ $stuck_count -eq 0 ]]; then
         record_pass "ManifestWorks: no stuck resources"
     fi
 }
@@ -463,36 +491,29 @@ check_mca_crd_terminating() {
 # dashboards of every enabled right-sizing feature are there. Only MCOA mode needs
 # them: always on 5.x, on 2.17 when the MCO CR has the right-sizing-capable annotation.
 check_coo_perses() {
-    local annotation rs_enabled coo_ns coo_csv=""
-    annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-        -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
-        --request-timeout=10s 2>/dev/null || echo "")
-
-    if [[ -z "$annotation" ]] && ! release_is_5x; then
-        record_skip "COO/Perses: MCO mode (not applicable)"
-        return
-    fi
-    if ! rs_enabled=$(rs_enabled_configmaps); then
+    local mco rs_enabled
+    if ! mco=$(mco_cr_json); then
         record_skip "COO/Perses: could not read the MCO CR"
         return
     fi
+    if [[ "$(get_current_mode "$mco")" != "mcoa" ]]; then
+        record_skip "COO/Perses: MCO mode (not applicable)"
+        return
+    fi
+    rs_enabled=$(rs_enabled_configmaps "$mco")
     if [[ -z "$rs_enabled" ]]; then
         record_skip "COO/Perses: right-sizing is off (not applicable)"
         return
     fi
 
-    # MCOA installs it in the first namespace; an older or manual install can be
-    # in the second.
-    for coo_ns in openshift-cluster-observability-operator openshift-operators; do
-        coo_csv=$($KUBE_CLI get csv -n "$coo_ns" --no-headers \
-            --request-timeout=10s 2>/dev/null | grep 'cluster-observability-operator' | head -1 || true)
-        [[ -z "$coo_csv" ]] || break
-    done
-
     local reason="Look for the reason in MCOA's log, and up to ACM 5.0 also in the ManifestWork of the hub:
          oc logs -n $OBS_NAMESPACE deployment/multicluster-observability-addon-manager | grep -iE 'perses|coo|cluster.observability.operator' | tail -20
          oc get manifestwork -A -o json | grep 'Failed to apply manifest:'"
-    if [[ -z "$coo_csv" ]]; then
+    local coo_rc=0
+    check_coo_installed || coo_rc=$?
+    if [[ $coo_rc -eq 2 ]]; then
+        add_issue "WARN" "COO/Perses: could not read the ClusterServiceVersions" "Check: oc get csv -A"
+    elif [[ $coo_rc -ne 0 ]]; then
         add_issue "WARN" "COO not installed (required for Perses dashboards in MCOA mode)" "$reason"
     else
         # COO ships dashboards of its own, so a plain count proves nothing.
@@ -520,33 +541,36 @@ check_coo_perses() {
 # Section 4: Cluster Connectivity
 # =============================================================================
 
+# Check that every ManagedCluster is Available. One that is being deleted is only named:
+# "import it again" would be the wrong advice. The checks that miss something on such a
+# cluster leave it out (check_stuck_manifestworks, check_klusterletaddonconfig,
+# check_rs_resources).
 check_managedcluster_health() {
-    local mc_list
-    mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}' \
-        --request-timeout=10s 2>/dev/null || echo "")
-
-    if [[ -z "$mc_list" ]]; then
-        record_pass "ManagedClusters: none found"
+    local fleet deleting rows mc avail unhealthy=0
+    if ! fleet=$(kube_retry $KUBE_CLI get managedcluster -o json --request-timeout=10s 2>/dev/null); then
+        add_issue "WARN" "ManagedClusters: could not be read" "Check: oc get managedcluster"
+        return
+    fi
+    deleting=$(mc_deleting_names "$(mc_vendor_json_from "$fleet")")
+    [[ -z "$deleting" ]] || add_issue "WARN" "ManagedClusters not checked, being deleted: $deleting" \
+        "Wait until they are gone. An add-on or a ManifestWork can hold them: oc get managedclusteraddon,manifestwork -n <cluster name>"
+    rows=$(jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name + " " +
+        ([.status.conditions[]? | select(.type == "ManagedClusterConditionAvailable") | .status][0] // "Unknown")' <<< "$fleet")
+    if [[ -z "$rows" ]]; then
+        [[ -n "$deleting" ]] || record_pass "ManagedClusters: none found"
         return
     fi
 
-    local unhealthy=0
-    for mc in $mc_list; do
-        local avail
-        avail=$($KUBE_CLI get managedcluster "$mc" \
-            -o jsonpath='{.status.conditions[?(@.type=="ManagedClusterConditionAvailable")].status}' \
-            --request-timeout=10s 2>/dev/null || echo "Unknown")
+    while read -r mc avail; do
         if [[ "$avail" != "True" ]]; then
             add_issue "WARN" "ManagedCluster $mc: Available=$avail" \
                 "bin/add-managed-cluster add $mc --force-import"
             ((unhealthy++)) || true
         fi
-    done
+    done <<< "$rows"
 
     if [[ $unhealthy -eq 0 ]]; then
-        local count
-        count=$(echo "$mc_list" | wc -w | tr -d ' ')
-        record_pass "ManagedClusters: $count cluster(s), all Available"
+        record_pass "ManagedClusters: $(wc -l <<< "$rows" | tr -d ' ') cluster(s), all Available"
     fi
 }
 
@@ -583,17 +607,20 @@ check_spoke_metrics_collector() {
 
 # Check that every spoke has a KlusterletAddonConfig: ACM deploys no policy addons
 # without it. A failed read is an issue of its own, not "missing" and not a pass.
+# A cluster that is being deleted loses its own first, so it is left out.
 check_klusterletaddonconfig() {
     # A label selector: a jsonpath filter with != leaves out every cluster without the label.
     local mc mc_list kac_list missing=0
     if ! mc_list=$(kube_retry $KUBE_CLI get managedcluster -l 'local-cluster!=true' \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=10s 2>/dev/null) ||
+            -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' \
+            --request-timeout=10s 2>/dev/null) ||
        ! kac_list=$(kube_retry $KUBE_CLI get klusterletaddonconfig -A \
             -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' --request-timeout=10s 2>/dev/null); then
         add_issue "WARN" "KlusterletAddonConfig: could not read the ManagedClusters or their KlusterletAddonConfigs" \
             "Check: oc get managedcluster && oc get klusterletaddonconfig -A"
         return
     fi
+    mc_list=$(awk 'NF == 1 {print $1}' <<< "$mc_list")
 
     if [[ -z "$mc_list" ]]; then
         record_pass "KlusterletAddonConfig: no non-hub clusters"
@@ -619,43 +646,38 @@ check_klusterletaddonconfig() {
 
 # The right-sizing features that are on in the MCO CR, as the names of their
 # ConfigMaps (workload and pod exist from ACM 5.1 on).
+# Args: the CR from mco_cr_json (may be empty).
 # Stdout: the names, one per line (empty when right-sizing is off or there is no
 #   MCO CR).
-# Returns: 0 read; 1 the read failed, which must not pass as "off".
 rs_enabled_configmaps() {
-    local mco cm
-    mco=$(kube_retry $KUBE_CLI get mco "$MCO_NAME" --ignore-not-found -o json --request-timeout=10s) || return 1
+    local cm
     for cm in $(rs_profile_configmap_names); do
-        [[ "$(rs_profile_feature_state "$mco" "$cm")" != "enabled" ]] || echo "$cm"
+        [[ "$(rs_profile_feature_state "${1:-null}" "$cm")" != "enabled" ]] || echo "$cm"
     done
 }
 
-# Check the right-sizing ConfigMaps and what delivers the rules: Policies in MCO
-# mode, the PrometheusRules in every cluster's ManifestWorks in MCOA mode. MCOA
-# renders them for OpenShift clusters only, so each of these is an issue: an
-# OpenShift cluster without the rule of an enabled feature, another cluster with
-# rules, a vendor override, a failed read. A feature whose placementConfiguration
+# Check the right-sizing ConfigMaps and what delivers the rules: the Policy of every
+# enabled feature in MCO mode, the PrometheusRules in every cluster's ManifestWorks in
+# MCOA mode. MCOA renders them for OpenShift clusters only, so each of these is an
+# issue: an OpenShift cluster without the rule of an enabled feature, another cluster
+# with rules, a vendor override, a failed read. A feature whose placementConfiguration
 # selects clusters is not compared per cluster: the ones it leaves out have no rule
-# on purpose. Vendor overrides are listed in MCOA mode even when MCO is not Ready or
-# RS is off: a leftover override changes what MCOA renders once RS is on.
+# on purpose. A cluster that is being deleted is not checked (mc_deleting_names says
+# why). Vendor overrides are listed in MCOA mode even when MCO is not Ready or RS is
+# off: a leftover override changes what MCOA renders once RS is on.
 check_rs_resources() {
-    # Delivery mode: MCOA on 5.x; on 2.17 when the MCO CR has the
-    # right-sizing-capable annotation.
-    local rs_mode="mco"
-    if release_is_5x; then
-        rs_mode="mcoa"
-    else
-        local annotation
-        annotation=$($KUBE_CLI get mco "$MCO_NAME" \
-            -o jsonpath="{.metadata.annotations.observability\.open-cluster-management\.io/right-sizing-capable}" \
-            --request-timeout=10s 2>/dev/null || echo "")
-        if [[ -n "$annotation" ]]; then rs_mode="mcoa"; fi
-    fi
+    # The mode does not need the CR on 5.x, so the overrides are listed without it, too.
+    local mco mco_read=true rs_mode
+    mco=$(mco_cr_json) || { mco=""; mco_read=false; }
+    rs_mode=$(get_current_mode "$mco")
 
     # With an override, an OpenShift cluster counts as another vendor below.
-    local vendors="" vendors_read=true override_lines="" override_line
+    local vendors="" vendors_read=true deleting override_lines="" override_line
     if [[ "$rs_mode" == "mcoa" ]]; then
         vendors=$(mc_vendor_json) || { vendors=""; vendors_read=false; }
+        deleting=$(mc_deleting_names "$vendors")
+        vendors=$(mc_not_deleting "$vendors")
+        [[ -z "$deleting" ]] || record_skip "RS resources (MCOA mode): not checked, being deleted: $deleting"
         override_lines=$(mc_vendor_override_lines "$vendors")
         while IFS= read -r override_line; do
             [[ -n "$override_line" ]] || continue
@@ -669,10 +691,11 @@ check_rs_resources() {
     local rs_enabled=""
     if [[ "$MCO_READY" != "true" ]]; then
         record_skip "RS resources: MCO not Ready (skipped)"
-    elif ! rs_enabled=$(rs_enabled_configmaps); then
+    elif [[ "$mco_read" != "true" ]]; then
         add_issue "WARN" "RS resources: could not read the MCO CR" "oc get mco $MCO_NAME -o yaml"
-    elif [[ -z "$rs_enabled" ]]; then
-        record_pass "RS: all features disabled"
+    else
+        rs_enabled=$(rs_enabled_configmaps "$mco")
+        [[ -n "$rs_enabled" ]] || record_pass "RS: all features disabled"
     fi
     if [[ -z "$rs_enabled" ]]; then
         [[ "$vendors_read" == "true" ]] || \
@@ -683,14 +706,17 @@ check_rs_resources() {
     fi
 
     # Check ConfigMaps. MCO mode has none for workload and pod right-sizing. MCOA
-    # uses its default placement (every cluster) while a ConfigMap is missing.
-    local cm cm_json cm_issues=0 expected_rules="" narrowed_rules=""
+    # uses its default placement (every cluster) while a ConfigMap is missing. After one
+    # failed read nothing more is read: on a sick hub each read can take a minute.
+    local cm cm_json cm_issues=0 expected_rules="" narrowed_rules="" unreadable=""
     for cm in $rs_enabled; do
         [[ "$rs_mode" == "mcoa" || "$cm" =~ ^rs-(namespace|virt)-config$ ]] || continue
-        if ! cm_json=$($KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" -o json --request-timeout=10s 2>/dev/null); then
-            cm_json=""
-            ((cm_issues++)) || true
+        if ! cm_json=$(kube_retry $KUBE_CLI get configmap "$cm" -n "$OBS_NAMESPACE" --ignore-not-found -o json \
+                --request-timeout=10s 2>/dev/null); then
+            unreadable="the ConfigMap $cm"
+            break
         fi
+        [[ -n "$cm_json" ]] || ((cm_issues++)) || true
         if jq -r '.data.placementConfiguration // ""' <<< "$cm_json" | grep -i 'requiredClusterSelector' >/dev/null; then
             narrowed_rules+=" $(rs_profile_rule_name "$cm")"
         else
@@ -698,35 +724,52 @@ check_rs_resources() {
         fi
     done
 
-    local delivery_issues=0
     if [[ "$rs_mode" == "mco" ]]; then
         # Workload and pod have no Policy resources. A cluster with only those
         # features on is not missing namespace or virtualization policies.
-        if [[ -z "$expected_rules$narrowed_rules" ]]; then
+        if [[ -z "$expected_rules$narrowed_rules$unreadable" ]]; then
             record_pass "RS resources (MCO mode): namespace and virtualization disabled"
             return
         fi
-        # MCO mode — check Policies (use fully-qualified name to avoid Kyverno collision)
-        local policy_count
-        policy_count=$($KUBE_CLI get policy.policy.open-cluster-management.io \
-            -n open-cluster-management-global-set --no-headers \
-            --request-timeout=10s 2>/dev/null | grep -c 'rs-' || true)
-        if [[ $policy_count -eq 0 ]]; then ((delivery_issues++)) || true; fi
+        # MCO mode — check the Policy of each feature, in the feature's namespaceBinding
+        # (fully-qualified name: Kyverno has a Policy, too)
+        local policy policy_ns policy_count=0 missing_policies=""
+        for cm in $rs_enabled; do
+            case "$cm" in
+                rs-namespace-config) policy="rs-prom-rules-policy" ;;
+                rs-virt-config)      policy="rs-virt-prom-rules-policy" ;;
+                *) continue ;;
+            esac
+            [[ -z "$unreadable" ]] || break
+            policy_ns=$(rs_policy_namespace "$mco" "$cm")
+            case "$(resource_state policy.policy.open-cluster-management.io "$policy" "$policy_ns")" in
+                present) ((policy_count++)) || true ;;
+                absent)  missing_policies+=" $policy_ns/$policy" ;;
+                *)       unreadable="the Policy $policy" ;;
+            esac
+        done
 
-        if [[ $cm_issues -gt 0 || $delivery_issues -gt 0 ]]; then
-            add_issue "WARN" "RS resources (MCO mode): $cm_issues ConfigMap(s) missing, $policy_count Policy(s) found" \
-                "Toggle RS features to trigger reconciliation:
-         oc patch mco observability --type merge -p '{\"spec\":{\"capabilities\":{\"platform\":{\"analytics\":{\"namespaceRightSizingRecommendation\":{\"enabled\":false},\"virtualizationRightSizingRecommendation\":{\"enabled\":false}}}}}}'
-         sleep 15
-         oc patch mco observability --type merge -p '{\"spec\":{\"capabilities\":{\"platform\":{\"analytics\":{\"namespaceRightSizingRecommendation\":{\"enabled\":true},\"virtualizationRightSizingRecommendation\":{\"enabled\":true}}}}}}'"
-        else
+        if [[ -n "$unreadable" ]]; then
+            add_issue "WARN" "RS resources (MCO mode): could not read $unreadable" \
+                "Check the hub API and your access, then run cluster-diagnose again:
+         oc get configmap -n $OBS_NAMESPACE && oc get policy.policy.open-cluster-management.io -A"
+        fi
+        if [[ $cm_issues -gt 0 || -n "$missing_policies" ]]; then
+            # Not by turning the features off and on: that deletes the ConfigMaps with the
+            # user's settings.
+            add_issue "WARN" "RS resources (MCO mode): $cm_issues ConfigMap(s) missing, Policies missing:${missing_policies:- none}" \
+                "Restart the MCO operator. It creates what is missing and keeps your settings:
+         oc rollout restart deployment/multicluster-observability-operator -n $ACM_NAMESPACE
+         If that does not help, look for the reason in its log:
+         oc logs -n $ACM_NAMESPACE deployment/multicluster-observability-operator --tail=100"
+        elif [[ -z "$unreadable" ]]; then
             record_pass "RS resources (MCO mode): ConfigMaps present, $policy_count Policy(s)"
         fi
     else
         # MCOA mode — check the ManifestWork PrometheusRules of every cluster
         local mc rule_names rule missing mw_pr_total=0
-        local unreadable="" not_read="" without_rules="" missing_rules="" unexpected_rules=""
-        [[ "$vendors_read" == "true" ]] || unreadable="the ManagedClusters"
+        local not_read="" without_rules="" missing_rules="" unexpected_rules=""
+        [[ "$vendors_read" == "true" ]] || unreadable="${unreadable:-the ManagedClusters}"
         for mc in $(jq -r '.[].name' <<< "$vendors"); do
             # After one failed read the others are named, not read: on a sick
             # hub each read can take ~94 s (kube_retry with a 20 s timeout).
@@ -763,7 +806,7 @@ check_rs_resources() {
         if [[ -n "$unreadable" ]]; then
             add_issue "WARN" "RS resources (MCOA mode): could not read $unreadable" \
                 "Check the hub API and your access, then run cluster-diagnose again:
-         oc get managedcluster && oc get manifestwork -A"
+         oc get managedcluster && oc get manifestwork -A && oc get configmap -n $OBS_NAMESPACE"
         fi
         if [[ -n "$unexpected_rules" ]]; then
             add_issue "WARN" "RS resources (MCOA mode): PrometheusRules rendered for non-OpenShift clusters:$unexpected_rules" \
@@ -807,11 +850,12 @@ check_rs_thanos_data() {
         return
     fi
 
-    local rs_enabled
-    if ! rs_enabled=$(rs_enabled_configmaps); then
+    local mco rs_enabled
+    if ! mco=$(mco_cr_json); then
         record_skip "RS data in Thanos: could not read the MCO CR (skipped)"
         return
     fi
+    rs_enabled=$(rs_enabled_configmaps "$mco")
 
     local token cm level count detail="" empty=false
     token=$($KUBE_CLI whoami -t 2>/dev/null || echo "")
@@ -827,7 +871,7 @@ check_rs_thanos_data() {
             "https://${route_host}/api/v1/query" \
             --data-urlencode "query=count(last_over_time(acm_rs:${level}:cpu_request[30m]))" 2>/dev/null | \
             jq -er 'select(.status == "success") | .data.result[0].value[1] // "0"' 2>/dev/null); then
-            add_issue "WARN" "RS data in Thanos: the $level query failed" \
+            add_issue "WARN" "RS data in Thanos: ${detail:+$detail, }the $level query failed" \
                 "Check rbac-query-proxy: oc get pods -n $OBS_NAMESPACE | grep rbac-query-proxy"
             return
         fi

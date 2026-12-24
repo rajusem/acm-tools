@@ -627,6 +627,7 @@ do_uninstall() {
 }
 
 # Print the state of the ACM install (subscription, CSV, MCH, image override) and the clusters.
+# Returns: 0 printed; 1 the ManagedClusters could not be read.
 do_status() {
     log_target_cluster
     log_step "ACM Installation Status"

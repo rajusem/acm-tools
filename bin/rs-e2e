@@ -90,6 +90,7 @@ MW_PR_COUNT=0
 MW_PR_ERRORS=0
 MW_PR_MISSING=0
 RS_BINDING_TEST_NS="rs-binding-test"
+E2E_CONTEXT_FILE=""   # the kubeconfig file of this run (e2e_own_context)
 
 SKIP_UNINSTALL=false
 MODE_SWITCH=false
@@ -176,6 +177,11 @@ Options:
 
 Positional:
   mco|mcoa               Force testing a specific mode (default: auto-detect)
+
+When it ends, also after Ctrl-C, rs-e2e puts the right-sizing settings of the hub back and
+removes its test objects from it. The mode stays as the last phase left it, and the
+workloads of phases 17 and 18 stay on the spokes until phase 22 runs. Never run two at
+once against one hub: the second takes the test settings of the first for the original ones.
 
 Examples:
   $(basename "$0") --skip-uninstall
@@ -332,6 +338,12 @@ phase_selected() {
     return 1
 }
 
+# Run one phase when it is selected, remove its test objects (remove_test_objects) and
+# record the result. A phase that leaves one behind fails.
+# Args: phase id, name, function.
+# Globals: clears PHASE_FAIL_REASON, PHASE_SKIP_REASON and PHASE_PASS_NOTE before the
+#   phase; when E2E_STOP_REASON is set, records SKIP and does not run it.
+# Returns: 0, also when the phase failed (record_result counts it).
 run_phase() {
     local id="$1" name="$2" fn="$3"
 
@@ -352,10 +364,17 @@ run_phase() {
     PHASE_SKIP_REASON=""
     PHASE_PASS_NOTE=""
 
-    local phase_start=$SECONDS
+    local phase_start=$SECONDS objects_before=${#E2E_TEST_OBJECTS[@]}
     set +e
     "$fn"
     local rc=$?
+    if [[ ${#E2E_TEST_OBJECTS[@]} -gt $objects_before ]]; then
+        log_substep "Removing the test objects of this phase"
+        if ! remove_test_objects "$objects_before" && [[ $rc -ne 1 ]]; then
+            rc=1
+            PHASE_FAIL_REASON="A test object could not be removed"
+        fi
+    fi
     set -e
     local phase_duration=$((SECONDS - phase_start))
 
@@ -717,7 +736,7 @@ verify_perses_dashboards() {
     if ! check_coo_installed; then
         log_info "  COO not yet installed, waiting up to ${TIMEOUT_COO_INSTALL}s..."
         if ! wait_until "$TIMEOUT_COO_INSTALL" 10 "COO installation" check_coo_installed; then
-            log_error "  COO not installed after ${TIMEOUT_COO_INSTALL}s (use --skip-perses-check to skip)"
+            log_error "  COO not installed, or not readable, after ${TIMEOUT_COO_INSTALL}s (use --skip-perses-check to skip)"
             return 1
         fi
     fi
@@ -727,12 +746,9 @@ verify_perses_dashboards() {
     ((errors += uiplugin_errors)) || true
 
     if [[ -z "$CAPTURED_COO_VERSION" ]]; then
-        CAPTURED_COO_VERSION=$($KUBE_CLI get csv -n openshift-operators --no-headers 2>/dev/null | \
-            awk '/^cluster-observability-operator/{sub(/cluster-observability-operator\./,"",$1); print $1; exit}')
-        local coo_ns="openshift-cluster-observability-operator"
-        CAPTURED_PERSES_IMAGE=$($KUBE_CLI get pods -n "$coo_ns" --no-headers \
-            -o custom-columns="NAME:.metadata.name,IMAGE:.spec.containers[0].image" 2>/dev/null | \
-            awk '/^perses-/{print $2; exit}')
+        CAPTURED_COO_VERSION=$(coo_csv | awk '{sub(/^cluster-observability-operator\./, "", $1); print $1}' || true)
+        CAPTURED_PERSES_IMAGE=$(perses_pod -o custom-columns="NAME:.metadata.name,IMAGE:.spec.containers[0].image" |
+            awk '{print $2}' || true)
     fi
 
     log_substep "Waiting for Perses dashboards to converge"
@@ -853,27 +869,6 @@ RS_EVAL_INTERVAL_SUPPORT="unknown"
 
 # MCOA_VENDOR_OVERRIDE_ANNOTATION, VENDOR_TRIGGER_LABEL and MCOA_VENDOR_JQ live in
 # lib/common.sh: the status tools use them too.
-
-# Names of the ManagedClusters that MCOA treats as OpenShift, one per line.
-# MCOA renders right-sizing PrometheusRules only for these, so the rule
-# counters must not expect any from the rest (see count_mw_prometheusrules).
-# A read failure is reported through the exit status rather than as an empty
-# list: silently returning nothing would reclassify the whole fleet as
-# non-OpenShift, and the counters would then blame every healthy cluster for
-# carrying rules it is supposed to carry.
-# Stdout: cluster names, newline-separated (may legitimately be empty).
-# Returns: 0 the fleet was read; 1 the read or jq failed.
-mc_openshift_names() {
-    local json
-    json=$($KUBE_CLI get managedcluster -o json --request-timeout=20s 2>/dev/null) || return 1
-    [[ -n "$json" ]] || return 1
-    jq -r "$MCOA_VENDOR_JQ"'
-            .items[]? |
-            {name: .metadata.name, labels: (.metadata.labels // {}),
-             annotations: (.metadata.annotations // {}),
-             claims: (.status.clusterClaims // [])} |
-            select(is_openshift) | .name' <<< "$json" 2>/dev/null || return 1
-}
 
 # Whether MCOA would treat one ManagedCluster as an OpenShift vendor.
 # Args: cluster name.
@@ -2374,7 +2369,8 @@ verify_adc_delegation() {
 # phase 9f applies is honoured here too.
 # A ManifestWork list or ManifestWork that cannot be read (or parsed) fails its
 # cluster: nothing was counted there, so no expectation was met. One deleted
-# between the list and the read is gone, not unreadable.
+# between the list and the read is gone, not unreadable. A cluster that is being
+# deleted is named and not counted (mc_deleting_names says why).
 # Args: expect_zero ("true" when the caller expects no rules anywhere).
 # Globals: sets MW_PR_COUNT (total rules), MW_PR_ERRORS (failed clusters; 1
 #   with MW_PR_COUNT 0 when the ManagedClusters could not be listed) and
@@ -2389,32 +2385,24 @@ count_mw_prometheusrules() {
     MW_PR_COUNT=0
     MW_PR_ERRORS=0
     MW_PR_MISSING=0
-    local mc_list ocp_set ocp_names vendor_known=true
+    local fleet mc skipped
     local name_filter='select(.metadata.name | test("acm-rs"))'
     if [[ "$ignore_gpu" == "true" ]]; then
         name_filter='select(.metadata.name | test("acm-rs")) | select(.metadata.name | test("acm-rs-gpu") | not)'
     fi
-    if ! mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{.items[*].metadata.name}' \
-            --request-timeout=20s 2>/dev/null); then
+    if ! fleet=$(mc_vendor_json); then
         # Not an empty fleet: nothing was counted, so no expectation was met.
         log_error "    Could not list ManagedClusters — RS PrometheusRules not counted"
         MW_PR_ERRORS=1
         return 1
     fi
-    if ocp_names=$(mc_openshift_names); then
-        ocp_set=" $(tr '\n' ' ' <<< "$ocp_names")"
-    else
-        # Could not resolve vendors. Fall back to the pre-vendor-aware behaviour
-        # — treat every cluster as OpenShift — rather than inverting the whole
-        # fleet's expectations on the strength of one failed read.
-        vendor_known=false
-        ocp_set=""
-        log_warn "    Could not read ManagedCluster vendors — assuming every cluster is OpenShift"
-    fi
+    skipped=$(mc_deleting_names "$fleet")
+    [[ -z "$skipped" ]] || log_info "    Not counted, being deleted: $skipped"
+    fleet=$(mc_not_deleting "$fleet")
 
-    for mc in $mc_list; do
+    for mc in $(jq -r '.[].name' <<< "$fleet"); do
         local is_ocp=true mc_expect_zero="$expect_zero"
-        if [[ "$vendor_known" == "true" && "$ocp_set" != *" $mc "* ]]; then
+        if [[ "$(mc_vendor_of "$fleet" "$mc")" == "non-openshift" ]]; then
             is_ocp=false
             mc_expect_zero=true
         fi
@@ -2686,6 +2674,12 @@ E2E_STOPPED_VM=""
 # for that spoke for the rest of the run and beyond.
 E2E_VENDOR_OVERRIDE_CLUSTER=""
 
+# What the phases put on the hub for a test, each as the oc arguments that remove it (no
+# spaces inside an argument). A phase adds its entry before it creates the object.
+# run_phase removes them after the phase. What is still listed when the run ends, because
+# the phase was interrupted or that failed, e2e_on_exit removes.
+E2E_TEST_OBJECTS=()
+
 # Set when the rest of the run must not go on (phase 9f could not lift its
 # vendor override): run_phase then records every later phase as SKIP with this
 # reason instead of running it against a cluster in an unknown state.
@@ -2816,9 +2810,31 @@ lift_vendor_override_or_stop() {
     return 1
 }
 
-# Whether this run still has something to put back on the hub.
+# Remove the test objects in E2E_TEST_OBJECTS, and forget each one that is gone.
+# Args: [how many entries at the start of the list to leave alone: a stuck object of an
+#   earlier phase must not hold up and fail every later one].
+# Cluster changes: runs the noted oc commands.
+# Returns: 0 none of these is left; 1 one could not be removed (logged). It stays in the
+#   list, so e2e_on_exit tries again.
+remove_test_objects() {
+    local keep="${1:-0}" entry err left=()
+    for entry in ${E2E_TEST_OBJECTS[@]+"${E2E_TEST_OBJECTS[@]}"}; do
+        if [[ ${#left[@]} -ge $keep ]]; then
+            err=$(kube_retry $KUBE_CLI $entry 2>&1 >/dev/null) && continue
+            [[ "$err" != *"(NotFound)"* && "$err" != *"doesn't have a resource type"* ]] || continue
+            log_error "  Could not remove a test object with '$entry': $err"
+        fi
+        left+=("$entry")
+    done
+    E2E_TEST_OBJECTS=(${left[@]+"${left[@]}"})
+    [[ ${#left[@]} -eq $keep ]]
+}
+
+# Whether this run still has something to put back on the hub, or to remove from it.
+# Returns: 0 it has; 1 it has not.
 e2e_restore_pending() {
-    [[ "${E2E_VENDOR_OVERRIDE_CLUSTER:+true} ${E2E_CAPTURED_INCIDENT:+true} \
+    [[ ${#E2E_TEST_OBJECTS[@]} -gt 0 || \
+        "${E2E_VENDOR_OVERRIDE_CLUSTER:+true} ${E2E_CAPTURED_INCIDENT:+true} \
         $E2E_CAPTURED_FEATURES_SET $E2E_CAPTURED_BINDING_SET \
         $E2E_CAPTURED_NS_PLACEMENT_SET $E2E_CAPTURED_VIRT_PLACEMENT_SET \
         $E2E_CAPTURED_WL_PLACEMENT_SET $E2E_CAPTURED_POD_PLACEMENT_SET \
@@ -2826,7 +2842,7 @@ e2e_restore_pending() {
         $E2E_PROFILE_WORKLOAD_PENDING $E2E_PROFILE_POD_PENDING" == *true* ]]
 }
 
-# Whether the API server of the current context answers. Asks for about a minute:
+# Whether the API server of the hub answers. Asks for about a minute:
 # connections are refused while kube-apiserver restarts. A raw read stops at the
 # request timeout; a normal `oc get` retries the discovery first and hangs for
 # minutes on an unreachable server.
@@ -2844,22 +2860,24 @@ hub_api_answers() {
 # (UID-checked prometheusRuleConfig only), then the right-sizing state the other
 # phases captured (restore_captured_rs_state: the feature flags, each RS
 # ConfigMap's prometheusRuleConfig and placementConfiguration, namespaceBinding,
-# and incidentDetection), restarts a VM that phase 21b left stopped (patch only,
-# no wait), stops the Thanos port-forward and restores the original kubeconfig
-# context. Runs on normal exit, on a `set -u` abort, on Ctrl-C, SIGTERM and
+# and incidentDetection). Then it removes the test objects of an interrupted phase
+# (remove_test_objects), restarts a VM that phase 21b left stopped (patch only,
+# no wait), stops the Thanos port-forward and removes the kubeconfig file of the
+# run (e2e_own_context). Runs on normal exit, on a `set -u` abort, on Ctrl-C, SIGTERM and
 # SIGHUP, and when the reader of its output is gone (not on SIGKILL).
 # Signals are ignored from here on, so a second Ctrl-C cannot stop the restore
 # half way. A hub that does not answer is therefore given up on after a minute.
 # On one that answers, each RS ConfigMap can take TIMEOUT_E2E_RECONCILE twice:
 # to be deleted, and to be recreated. When it stops answering during the restore,
 # each of these waits can take about three times as long (wait_until), or longer
-# while oc has no cached discovery.
+# while oc has no cached discovery. A test object that stays gets two minutes.
 # Exit status: the one the run ended with; 1 instead of 0 when something was not
-#   put back. The original right-sizing settings are printed when one of them was
-#   not put back, but not for a vendor override alone. A missing MCO CR does not
-#   change the status; they are printed then, too (restore_captured_rs_state).
+#   put back or not removed. The original right-sizing settings are printed when one of
+#   them was not put back, but not for a vendor override alone. For a test object
+#   that is still there, the command that removes it is printed. A missing MCO CR does not
+#   change the status; the settings are printed then, too (restore_captured_rs_state).
 e2e_on_exit() {
-    local status=$? restored=true
+    local status=$? restored=true entry
     # The commands started below inherit this and ignore Ctrl-C too.
     trap '' INT TERM HUP PIPE
     # Write through a relay that outlives its reader. Ctrl-C also ends the `tee`
@@ -2876,7 +2894,10 @@ e2e_on_exit() {
                 settings=false
             fi
             restore_captured_rs_state || settings=false
-            if [[ "$settings" == "false" ]]; then
+            if [[ "$settings" == "true" ]]; then
+                # Not before the settings are back: they can still name a test object.
+                remove_test_objects || restored=false
+            else
                 restored=false
                 print_captured_rs_state
             fi
@@ -2887,6 +2908,10 @@ e2e_on_exit() {
             [[ -z "$E2E_VENDOR_OVERRIDE_CLUSTER" ]] || \
                 log_error "  The vendor override is still on ManagedCluster $E2E_VENDOR_OVERRIDE_CLUSTER (the next phase 9f run lifts it)"
         fi
+        for entry in ${E2E_TEST_OBJECTS[@]+"${E2E_TEST_OBJECTS[@]}"}; do
+            log_error "  A test object may still be on the hub. When the settings are back, remove it with:" \
+                "$(printf '%q ' $KUBE_CLI "--context=$HUB_CONTEXT" $entry)"
+        done
     fi
     if [[ -n "${E2E_STOPPED_VM:-}" ]]; then
         local ctx ns vm
@@ -2902,7 +2927,7 @@ e2e_on_exit() {
         fi
     fi
     stop_thanos_port_forward
-    $KUBE_CLI config use-context "${ORIGINAL_CONTEXT:-}" &>/dev/null 2>&1 || true
+    [[ -z "$E2E_CONTEXT_FILE" ]] || rm -f "${E2E_CONTEXT_FILE:?}"
     [[ "$restored" == "true" || $status -ne 0 ]] || exit 1
 }
 
@@ -3562,8 +3587,8 @@ phase_0() {
 # =============================================================================
 
 # Cluster changes: turns every right-sizing feature on (e2e_on_exit restores the
-#   flags); creates the legacy resources, which the operator deletes; restarts
-#   the MCO operator.
+#   flags); creates the legacy resources, which the operator deletes (run_phase
+#   removes one that it did not); restarts the MCO operator.
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_0a() {
     if ! release_is_50; then
@@ -3581,6 +3606,7 @@ phase_0a() {
     log_substep "Pre-creating labeled legacy MCO Policy resources (upgrade simulation)"
     local label="observability.open-cluster-management.io/managed-by=analytics-rightsizing"
     local ns="$GLOBAL_SET_NAMESPACE"
+    E2E_TEST_OBJECTS+=("delete policy.policy.open-cluster-management.io,placementbinding.policy.open-cluster-management.io,placement.cluster.open-cluster-management.io -n $ns -l $label --timeout=120s")
 
     # policy/rs-prom-rules-policy
     $KUBE_CLI apply -f - <<YAML || { PHASE_FAIL_REASON="Failed to create legacy policy"; return 1; }
@@ -3908,8 +3934,8 @@ phase_2d() {
 # Phase 2e (MCO mode): namespaceBinding moves the Policies, Placements and
 # PlacementBindings to the named namespace, and back again when it is reset.
 # Cluster changes: may switch to MCO mode; sets the right-sizing flags and
-#   namespaceBinding (e2e_on_exit restores them); creates and deletes the test
-#   namespace.
+#   namespaceBinding (e2e_on_exit restores them); creates the test namespace
+#   (run_phase deletes it).
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_2e() {
     if release_is_5x; then
@@ -3928,14 +3954,14 @@ phase_2e() {
         resource_exists placement rs-placement "$GLOBAL_SET_NAMESPACE" || true
 
     log_substep "Creating test namespace $RS_BINDING_TEST_NS"
+    E2E_TEST_OBJECTS+=("delete namespace $RS_BINDING_TEST_NS --ignore-not-found --timeout=120s")
     kube_retry $KUBE_CLI create namespace "$RS_BINDING_TEST_NS" 2>/dev/null || true
 
     log_substep "Patching namespaceBinding to $RS_BINDING_TEST_NS"
-    if ! patch_rs_namespace_binding "$RS_BINDING_TEST_NS" "$RS_BINDING_TEST_NS"; then
-        kube_retry $KUBE_CLI delete namespace "$RS_BINDING_TEST_NS" --ignore-not-found 2>/dev/null || true
+    patch_rs_namespace_binding "$RS_BINDING_TEST_NS" "$RS_BINDING_TEST_NS" || {
         PHASE_FAIL_REASON="Could not change namespaceBinding"
         return 1
-    fi
+    }
 
     wait_until "$TIMEOUT_E2E_RECONCILE" 5 "resources in new namespace" \
         resource_exists placement rs-placement "$RS_BINDING_TEST_NS" || true
@@ -3982,9 +4008,6 @@ phase_2e() {
     log_substep "Verifying resources absent from $RS_BINDING_TEST_NS"
     assert_not_exists placement rs-placement "$RS_BINDING_TEST_NS" || ((errors++)) || true
     assert_not_exists placement rs-virt-placement "$RS_BINDING_TEST_NS" || ((errors++)) || true
-
-    log_substep "Cleaning up test namespace"
-    kube_retry $KUBE_CLI delete namespace "$RS_BINDING_TEST_NS" --ignore-not-found 2>/dev/null || true
 
     if [[ $errors -gt 0 ]]; then
         PHASE_FAIL_REASON="$errors assertion(s) failed during namespaceBinding change"
@@ -4567,7 +4590,8 @@ phase_6() {
 # Phase 7 (MCOA mode): a change of rs-namespace-config must not make MCO create
 # its Policy resources.
 # Cluster changes: may switch to MCOA mode; sets the right-sizing flags
-#   (e2e_on_exit restores them); adds a key to rs-namespace-config and removes it.
+#   (e2e_on_exit restores them); adds a key to rs-namespace-config (run_phase
+#   removes it).
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_7() {
     if release_is_216; then
@@ -4589,6 +4613,7 @@ phase_7() {
     }
 
     log_substep "Modifying RS ConfigMap (adding testKey)"
+    E2E_TEST_OBJECTS+=("patch configmap rs-namespace-config -n $OBS_NAMESPACE --type=merge -p {\"data\":{\"testKey\":null}} --request-timeout=15s")
     patch_rs_config_data rs-namespace-config testKey testValue || {
         PHASE_FAIL_REASON="Could not update rs-namespace-config"
         return 1
@@ -4599,12 +4624,6 @@ phase_7() {
     log_substep "Verifying NO Policy created as side-effect"
     assert_not_exists policy rs-prom-rules-policy "$GLOBAL_SET_NAMESPACE" || ((errors++)) || true
     assert_not_exists placementbinding rs-policyset-binding "$GLOBAL_SET_NAMESPACE" || ((errors++)) || true
-
-    log_substep "Reverting ConfigMap change"
-    unset_rs_config_data rs-namespace-config testKey || {
-        PHASE_FAIL_REASON="Could not remove testKey from rs-namespace-config"
-        return 1
-    }
 
     CURRENT_MODE="mcoa"
 
@@ -4625,9 +4644,9 @@ phase_7() {
 # original clusters. MCOA is restarted as a fallback when it does not pick up a
 # ConfigMap change within 60s.
 # Cluster changes: may switch to MCOA mode; sets the right-sizing flags
-#   (e2e_on_exit restores them); labels a spoke rs-e2e-filter=selected (removed
-#   again) and rewrites placementConfiguration of rs-namespace-config, then puts
-#   back the one it found (e2e_on_exit restores the original of the run).
+#   (e2e_on_exit restores them); labels a spoke rs-e2e-filter=selected (run_phase
+#   removes the label) and rewrites placementConfiguration of rs-namespace-config,
+#   then puts back the one it found (e2e_on_exit restores the original of the run).
 # Globals: captures the E2E_CAPTURED_* originals once per run.
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_8() {
@@ -4682,6 +4701,7 @@ phase_8() {
 
     # Label the spoke cluster so the in-memory predicate can select it
     log_substep "Labeling $spoke_name for placement filter"
+    E2E_TEST_OBJECTS+=("label managedcluster $spoke_name rs-e2e-filter- --request-timeout=20s")
     kube_retry $KUBE_CLI label managedcluster "$spoke_name" rs-e2e-filter=selected --overwrite || {
         PHASE_FAIL_REASON="Could not label ManagedCluster $spoke_name"
         return 1
@@ -4707,7 +4727,6 @@ PLACEMENTEOF
 )
 
     patch_rs_config_data rs-namespace-config placementConfiguration "$placement_yaml" || {
-        kube_retry $KUBE_CLI label managedcluster "$spoke_name" rs-e2e-filter- --overwrite 2>/dev/null || true
         PHASE_FAIL_REASON="Could not apply the placement filter to rs-namespace-config"
         return 1
     }
@@ -4746,9 +4765,6 @@ PLACEMENTEOF
 
     log_substep "Putting the original placement back"
     restore_rs_placement rs-namespace-config "$placement_before" || ((errors++)) || true
-
-    # Remove the test label
-    kube_retry $KUBE_CLI label managedcluster "$spoke_name" rs-e2e-filter- --overwrite 2>/dev/null || true
 
     # Wait for MCOA to auto-detect reset
     log_substep "Waiting for MCOA to auto-detect placement reset"
@@ -4998,8 +5014,8 @@ phase_9d() {
 # Phase 9e (MCOA mode): namespaceBinding belongs to MCO mode, so changing it
 # creates no Policy and leaves the ConfigMaps and PrometheusRules alone.
 # Cluster changes: may switch to MCOA mode; sets the right-sizing flags and
-#   namespaceBinding (e2e_on_exit restores them); creates and deletes the test
-#   namespace.
+#   namespaceBinding (e2e_on_exit restores them); creates the test namespace
+#   (run_phase deletes it).
 # Returns: 0 pass; 1 fail (sets PHASE_FAIL_REASON); 2 skip (sets PHASE_SKIP_REASON).
 phase_9e() {
     if release_is_216; then
@@ -5015,14 +5031,14 @@ phase_9e() {
     ensure_rs_baseline || return 1
 
     log_substep "Creating test namespace $RS_BINDING_TEST_NS"
+    E2E_TEST_OBJECTS+=("delete namespace $RS_BINDING_TEST_NS --ignore-not-found --timeout=120s")
     kube_retry $KUBE_CLI create namespace "$RS_BINDING_TEST_NS" 2>/dev/null || true
 
     log_substep "Patching namespaceBinding to $RS_BINDING_TEST_NS"
-    if ! patch_rs_namespace_binding "$RS_BINDING_TEST_NS" "$RS_BINDING_TEST_NS"; then
-        kube_retry $KUBE_CLI delete namespace "$RS_BINDING_TEST_NS" --ignore-not-found 2>/dev/null || true
+    patch_rs_namespace_binding "$RS_BINDING_TEST_NS" "$RS_BINDING_TEST_NS" || {
         PHASE_FAIL_REASON="Could not change namespaceBinding"
         return 1
-    fi
+    }
 
     wait_for_reconcile 30 "MCO reconcile after binding change"
 
@@ -5063,9 +5079,6 @@ phase_9e() {
         log_error "  Could not reset namespaceBinding"
         ((errors++)) || true
     }
-
-    log_substep "Cleaning up test namespace"
-    kube_retry $KUBE_CLI delete namespace "$RS_BINDING_TEST_NS" --ignore-not-found 2>/dev/null || true
 
     CURRENT_MODE="mcoa"
 
@@ -8962,6 +8975,18 @@ print_summary() {
 # Main
 # =============================================================================
 
+# Give this run, and the scripts it starts, a current context of their own: the hub.
+# Another terminal can change the user's one during the run, and the phases and the restore
+# would then work on that cluster. oc reads the current context from the first KUBECONFIG
+# file that has one, and `config use-context` writes it there.
+# Globals: sets E2E_CONTEXT_FILE, which e2e_on_exit removes, and KUBECONFIG (exported).
+e2e_own_context() {
+    E2E_CONTEXT_FILE=$(mktemp "${TMPDIR:-/tmp}/rs-e2e-context.XXXXXX")
+    jq -n --arg hub "$HUB_CONTEXT" '{apiVersion: "v1", kind: "Config", "current-context": $hub}' \
+        > "$E2E_CONTEXT_FILE"
+    export KUBECONFIG="$E2E_CONTEXT_FILE:${KUBECONFIG:-$HOME/.kube/config}"
+}
+
 # Parse the options, detect the release and default phase list, run the
 # optional build or image-override pre-phase, then every selected phase in
 # order, and print the summary. The EXIT trap (e2e_on_exit) restores what the
@@ -8975,11 +9000,15 @@ main() {
 
     E2E_START_TIME=$SECONDS
 
-    init_acm_tools
-    init_hub_context
-    trap e2e_on_exit EXIT   # superset of init_hub_context's trap (also restarts a VM 21b left stopped)
+    trap e2e_on_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    ensure_cli
+    # Not init_hub_context: it changes the user's context, and puts it back in the end.
+    e2e_own_context
+    switch_context "$HUB_CONTEXT"   # stops here, with the names there are, when there is no such context
+    check_cluster_connection
+    detect_acm_namespace
     detect_release
     apply_release_phase_defaults
 

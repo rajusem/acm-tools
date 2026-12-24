@@ -3,7 +3,7 @@ cluster-diagnose, rs-collect-must-gather). Never contacts a cluster.
 
 State lives in the JSON file named by RS_TOOLS_TEST_STATE:
   mch_version   the MultiClusterHub status.currentVersion
-  mco           the MultiClusterObservability object
+  mco           the MultiClusterObservability object, or null when there is none
   mcs           the ManagedCluster items
   mws           {namespace: [ManifestWork, ...]}
   fail          call names that fail: "mc_json" (the ManagedCluster list as
@@ -11,8 +11,8 @@ State lives in the JSON file named by RS_TOOLS_TEST_STATE:
                 and "mw_list:<namespace>"
   raw           answers for other calls, looked up first: {prefix: answer}. The
                 prefix is a call without its --context and --request-timeout
-                flags, or "<context>: <call>" (the --context flag, else the
-                current context); the answer is the text to print, or
+                flags, or "<context>: <call>" (the last --context flag, as in oc,
+                else the current context); the answer is the text to print, or
                 {"error": text} to fail with. A list holds the answers of the
                 first calls; the calls after them get the normal answer
 Every call is appended to state["calls"] as typed.
@@ -28,10 +28,11 @@ RS_RULES = ("acm-rs-namespace-prometheus-rules", "acm-rs-virt-prometheus-rules",
 MW_NAME = "addon-multicluster-observability-addon-deploy-0"
 
 
-def cluster(name, labels=None, annotations=None, claims=None):
+def cluster(name, labels=None, annotations=None, claims=None, deleting=False):
     """A ManagedCluster; the spec carries a client config the bundle must drop."""
     return {"apiVersion": "cluster.open-cluster-management.io/v1", "kind": "ManagedCluster",
             "metadata": {"name": name, "labels": labels or {}, "annotations": annotations or {},
+                         **({"deletionTimestamp": "2026-12-24T00:00:00Z"} if deleting else {}),
                          "managedFields": [{"manager": "fixture"}]},
             "spec": {"hubAcceptsClient": True,
                      "managedClusterClientConfigs": [{"url": "https://api.fixture.invalid:6443",
@@ -107,7 +108,7 @@ def main():
         state["context"] = args[2]
     call = " ".join(args)
     flags = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--context=")]
-    context = flags[0] if flags else state.get("context")
+    context = flags[-1] if flags else state.get("context")
     raw = state.get("raw", {})
     prefix = next((p for p in raw if (call.startswith(p) or f"{context}: {call}".startswith(p)) and raw[p] != []), None)
     answer = raw.get(prefix)
@@ -143,7 +144,13 @@ def main():
     elif args[:2] == ["get", "mch"]:
         emit("open-cluster-management" if "metadata.namespace" in output else state["mch_version"])
     elif args[:2] == ["get", "mco"]:
-        emit(state["mco"] if output == "json" else jsonpath(state["mco"], output))
+        if state["mco"] is None:
+            if "--ignore-not-found" in args:
+                return 0
+            print('Error from server (NotFound): multiclusterobservabilities "observability" not found', file=sys.stderr)
+            return 1
+        emit(state["mco"] if output == "json" else "multiclusterobservability/observability" if output == "name"
+             else jsonpath(state["mco"], output))
     elif args[:2] == ["get", "managedcluster"]:
         hub = {c["metadata"]["name"]: c["metadata"]["labels"].get("local-cluster") for c in state["mcs"]}
         names = list(hub)
@@ -167,6 +174,9 @@ def main():
         elif output.startswith("custom-columns="):
             columns = [column.split(":", 1)[1] for column in output.split("=", 1)[1].split(",")]
             emit("\n".join("   ".join(cell(c, expr) for expr in columns)
+                           for c in state["mcs"] if c["metadata"]["name"] in names))
+        elif ".metadata.deletionTimestamp" in output:   # "<name> <time>" per line, no time when it is not being deleted
+            emit("\n".join(c["metadata"]["name"] + " " + c["metadata"].get("deletionTimestamp", "")
                            for c in state["mcs"] if c["metadata"]["name"] in names))
         else:
             emit(" ".join(names))

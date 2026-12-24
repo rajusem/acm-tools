@@ -1070,7 +1070,7 @@ kubectl logs -n open-cluster-management \
   -l name=multicluster-observability-operator --tail=100 | grep -i "right-siz"
 
 # List all RS-related resources on hub
-# MCO mode:
+# MCO mode (a feature with a namespaceBinding has them in that namespace):
 kubectl get placement,placementdecision -n open-cluster-management-global-set | grep rs-
 kubectl get policy -n open-cluster-management-global-set | grep rs-
 # MCOA mode (in-memory predicates, ConfigMap-stored):
@@ -1148,9 +1148,9 @@ oc get mco observability 2>&1  # should be NotFound
 |-----------|--------------|------------|
 | MCO Operator | `open-cluster-management` | MCH |
 | MCOA Addon Manager | `open-cluster-management-observability` | MCO |
-| RS Placements | `open-cluster-management-global-set` | MCO (Policy mode only) |
+| RS Placements | `open-cluster-management-global-set`, or the `namespaceBinding` of the feature | MCO (Policy mode only) |
 | RS ConfigMaps | `open-cluster-management-observability` | MCO or MCOA (shared, never deleted during mode switch) |
-| RS Policies | `open-cluster-management-global-set` | MCO (Policy mode only) |
+| RS Policies | `open-cluster-management-global-set`, or the `namespaceBinding` of the feature | MCO (Policy mode only) |
 | RS ManifestWorks | per managed cluster namespace | MCOA (ManifestWork mode only) |
 | CMA | cluster-scoped | MCO |
 | ADC | `open-cluster-management-observability` | MCO |

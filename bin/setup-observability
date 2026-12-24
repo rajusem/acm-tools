@@ -7,7 +7,7 @@
 #   setup-observability [options]
 #   setup-observability --skip-object-store   # Use existing object storage
 #   setup-observability --enable-rightsizing   # Also enable right-sizing
-#   setup-observability --status              # Show observability status
+#   setup-observability status                # Show observability status
 #
 # Sets up:
 #   1. Observability namespace
@@ -516,23 +516,22 @@ verify_rs_cleanup() {
 }
 
 # Print the state of the observability install (MCO, object storage, components) and the clusters.
+# Returns: 0 printed; 1 the MCO CR or the ManagedClusters could not be read.
 do_status() {
     log_step "Observability Status"
     echo ""
 
     # MCO CR
-    if resource_exists mco "$MCO_NAME"; then
-        local ready
-        ready=$(get_resource_field mco "$MCO_NAME" "" '{.status.conditions[?(@.type=="Ready")].status}')
-        if [[ "$ready" == "True" ]]; then
-            log_success "MCO CR: Ready"
-        else
-            local reason
-            reason=$(get_resource_field mco "$MCO_NAME" "" '{.status.conditions[?(@.type=="Ready")].message}')
-            log_warn "MCO CR: Not Ready ($reason)"
-        fi
-    else
+    local mco rc=0
+    if ! mco=$(mco_cr_json); then
+        log_error "MCO CR: could not be read"
+        rc=1
+    elif [[ -z "$mco" ]]; then
         log_warn "MCO CR: not found"
+    elif [[ "$(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Ready").status')" == "True" ]]; then
+        log_success "MCO CR: Ready"
+    else
+        log_warn "MCO CR: Not Ready ($(mco_cr_field "$mco" '.status.conditions[]? | select(.type == "Ready").message'))"
     fi
 
     # Stuck ManifestWorks
@@ -600,6 +599,7 @@ do_status() {
     done <<< "$rows"
 
     echo ""
+    return "$rc"
 }
 
 # --- Main ---

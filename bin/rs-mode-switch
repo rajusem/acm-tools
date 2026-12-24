@@ -44,21 +44,8 @@ usage() {
     echo "With no flag, disable turns those four off. GPU right-sizing is left unchanged."
 }
 
-get_rs_state() {
-    local ns_enabled virt_enabled wl_enabled pod_enabled
-    ns_enabled=$(get_resource_field mco "$MCO_NAME" "" \
-        '{.spec.capabilities.platform.analytics.namespaceRightSizingRecommendation.enabled}' || echo "")
-    virt_enabled=$(get_resource_field mco "$MCO_NAME" "" \
-        '{.spec.capabilities.platform.analytics.virtualizationRightSizingRecommendation.enabled}' || echo "")
-    wl_enabled=$(get_resource_field mco "$MCO_NAME" "" \
-        '{.spec.capabilities.platform.analytics.workloadRightSizingRecommendation.enabled}' || echo "")
-    pod_enabled=$(get_resource_field mco "$MCO_NAME" "" \
-        '{.spec.capabilities.platform.analytics.podRightSizingRecommendation.enabled}' || echo "")
-    echo "${ns_enabled:-unset}|${virt_enabled:-unset}|${wl_enabled:-unset}|${pod_enabled:-unset}"
-}
-
 # Log one right-sizing flag of the MCO CR: true as a success, false as an info
-# line, anything else (unset, or a failed read) as a warning.
+# line, unset as a warning.
 # Args: label, flag value.
 _log_rs_flag() {
     local label="$1" state="$2"
@@ -71,11 +58,25 @@ _log_rs_flag() {
     fi
 }
 
+# Log whether one hub resource of right-sizing is there.
+# Args: label, the log function for "not found" (log_error when its feature is on), type,
+#   name, namespace.
+_log_hub_resource() {
+    case "$(resource_state "$3" "$4" "$5")" in
+        present) log_success "  $1: exists" ;;
+        absent)  "$2" "  $1: not found" ;;
+        *)       log_error "  $1: could not be read" ;;
+    esac
+}
+
 # Switch right-sizing from MCO to MCOA mode (2.17), wait for the result and print
-# the status. On 5.x there is nothing to switch; on 2.16, and when the mode cannot
-# be read, it exits 1.
+# the status. On 5.x there is nothing to switch; on 2.16 it exits 1.
 # Args: --no-wait (optional) skips the waits.
-# Cluster changes: adds the right-sizing-capable annotation to the MCO CR.
+# Cluster changes: adds the right-sizing-capable annotation to the MCO CR; restarts
+#   MCOA when it does not render the rules by itself.
+# Returns: the code of do_status; a step that does not finish in time is only a warning.
+#   Without an MCO CR, when the mode cannot be read, or when the annotation cannot be
+#   set, the script exits 1 with an error.
 do_switch_mcoa() {
     if release_is_5x;  then log_info "ACM ${RS_MCH_VERSION:-$RS_RELEASE}: Always MCOA — no switch needed"; return 0; fi
     if release_is_216; then log_error "ACM 2.16 does not support MCOA mode"; exit 1; fi
@@ -83,8 +84,15 @@ do_switch_mcoa() {
     local no_wait=false
     [[ "${1:-}" == "--no-wait" ]] && no_wait=true
 
-    local current_mode
-    current_mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; exit 1; }
+    local mco_json current_mode
+    if ! mco_json=$(mco_cr_json); then
+        log_error "Could not read the right-sizing mode from the MCO CR '$MCO_NAME'"
+        exit 1
+    elif [[ -z "$mco_json" ]]; then
+        log_error "MCO CR '$MCO_NAME' not found. Set up observability first: bin/setup-observability"
+        exit 1
+    fi
+    current_mode=$(get_current_mode "$mco_json")
     if [[ "$current_mode" == "mcoa" ]]; then
         log_info "Already in MCOA mode — no change needed"
         do_status
@@ -104,8 +112,8 @@ do_switch_mcoa() {
         local elapsed=0
         local policy_timeout=60
         while [[ $elapsed -lt $policy_timeout ]]; do
-            if ! $KUBE_CLI get policy.policy.open-cluster-management.io rs-prom-rules-policy \
-                -n "$GLOBAL_SET_NAMESPACE" &>/dev/null; then
+            if not_resource_exists policy.policy.open-cluster-management.io rs-prom-rules-policy \
+                "$(rs_policy_namespace "$mco_json" rs-namespace-config)"; then
                 break
             fi
             printf "\r  ${BLUE}Waiting for Policy cleanup (%ds/%ds)...${NC}  " "$elapsed" "$policy_timeout" >&2
@@ -116,14 +124,14 @@ do_switch_mcoa() {
 
         log_substep "Verifying MCO Policy resource cleanup"
         local mco_cleanup_ok=true
-        if $KUBE_CLI get policy.policy.open-cluster-management.io rs-prom-rules-policy \
-            -n "$GLOBAL_SET_NAMESPACE" &>/dev/null; then
-            log_warn "MCO Policy rs-prom-rules-policy still exists — may need more time"
+        if ! not_resource_exists policy.policy.open-cluster-management.io rs-prom-rules-policy \
+            "$(rs_policy_namespace "$mco_json" rs-namespace-config)"; then
+            log_warn "MCO Policy rs-prom-rules-policy still exists (or could not be read) — may need more time"
             mco_cleanup_ok=false
         fi
-        if $KUBE_CLI get policy.policy.open-cluster-management.io rs-virt-prom-rules-policy \
-            -n "$GLOBAL_SET_NAMESPACE" &>/dev/null; then
-            log_warn "MCO Policy rs-virt-prom-rules-policy still exists — may need more time"
+        if ! not_resource_exists policy.policy.open-cluster-management.io rs-virt-prom-rules-policy \
+            "$(rs_policy_namespace "$mco_json" rs-virt-config)"; then
+            log_warn "MCO Policy rs-virt-prom-rules-policy still exists (or could not be read) — may need more time"
             mco_cleanup_ok=false
         fi
         if [[ "$mco_cleanup_ok" == "true" ]]; then
@@ -187,10 +195,9 @@ do_switch_mcoa() {
             log_substep "Waiting for Perses pod"
             local perses_timeout=$TIMEOUT_PERSES_READY
             local perses_ready=false
-            local coo_ns="openshift-cluster-observability-operator"
             for ((i=0; i<perses_timeout; i+=10)); do
                 local perses_phase
-                perses_phase=$($KUBE_CLI get pods -n "$coo_ns" --no-headers 2>/dev/null | awk '/^perses-/{print $3; exit}')
+                perses_phase=$(perses_pod | awk '{print $3}') || true
                 if [[ "$perses_phase" == "Running" ]]; then
                     perses_ready=true
                     break
@@ -206,7 +213,7 @@ do_switch_mcoa() {
                 # Wait for Perses dashboards to be created
                 log_substep "Waiting for Perses dashboards"
                 local ns_on virt_on wl_on pod_on
-                IFS='|' read -r ns_on virt_on wl_on pod_on <<< "$(get_rs_state)"
+                IFS='|' read -r ns_on virt_on wl_on pod_on <<< "$(mco_rs_flags "$mco_json")"
                 local expected_dashboards
                 expected_dashboards=$(rs_expected_dashboards "$ns_on" "$virt_on" "$wl_on" "$pod_on")
 
@@ -269,9 +276,9 @@ do_switch_mcoa() {
 # Args: --no-wait (optional) skips the waits.
 # Cluster changes: removes the right-sizing-capable annotation from the MCO CR;
 #   adds the key mcoTrigger to the RS ConfigMaps when no Policy appears.
-# Returns: 0, also when no Policy appears in time (logged as a warning). When the
-#   mode cannot be read, or the annotation cannot be removed, the script ends with
-#   the error of oc.
+# Returns: the code of do_status; a Policy that does not appear in time is only a
+#   warning. Without an MCO CR, when the mode cannot be read, or when the annotation
+#   cannot be removed, the script exits 1 with an error.
 do_switch_mco() {
     if release_is_5x;  then log_error "ACM ${RS_MCH_VERSION:-$RS_RELEASE} does not support MCO (Policy-based) mode"; exit 1; fi
     if release_is_216; then log_info "ACM 2.16: Already MCO — no switch needed"; do_status; return 0; fi
@@ -279,8 +286,15 @@ do_switch_mco() {
     local no_wait=false
     [[ "${1:-}" == "--no-wait" ]] && no_wait=true
 
-    local current_mode
-    current_mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; exit 1; }
+    local mco_json current_mode
+    if ! mco_json=$(mco_cr_json); then
+        log_error "Could not read the right-sizing mode from the MCO CR '$MCO_NAME'"
+        exit 1
+    elif [[ -z "$mco_json" ]]; then
+        log_error "MCO CR '$MCO_NAME' not found. Set up observability first: bin/setup-observability"
+        exit 1
+    fi
+    current_mode=$(get_current_mode "$mco_json")
     if [[ "$current_mode" == "mco" ]]; then
         log_info "Already in MCO mode — no change needed"
         do_status
@@ -305,8 +319,8 @@ do_switch_mco() {
         local elapsed=0
         local timeout=60
         while [[ $elapsed -lt $timeout ]]; do
-            if $KUBE_CLI get policy.policy.open-cluster-management.io rs-prom-rules-policy \
-                -n "$GLOBAL_SET_NAMESPACE" &>/dev/null; then
+            if resource_exists policy.policy.open-cluster-management.io rs-prom-rules-policy \
+                "$(rs_policy_namespace "$mco_json" rs-namespace-config)"; then
                 policies_created=true
                 break
             fi
@@ -340,25 +354,15 @@ do_switch_mco() {
 # Turn one right-sizing feature on or off and leave the others alone.
 # Args: "ns", "virt", "workload" or "pod"; "true" or "false".
 # Cluster changes: patches the MCO CR.
-# Exits 1 when the CRD cannot be read, or lacks the workload or pod field asked for.
+# Returns: 0 patched; non-zero, with an error message, when the CRD lacks the workload
+#   or pod field asked for or the patch failed.
 apply_only_flag() {
-    local only="$1" on="$2" support_rc=0
-    workload_pod_rs_supported || support_rc=$?
-    if [[ $support_rc -eq 2 ]]; then
-        log_error "Could not tell whether this MCO CRD has workload and pod right-sizing"
-        exit 1
-    fi
-    case "$only" in
-        ns)       patch_mco_analytics_flags "namespace=$on" ;;
-        virt)     patch_mco_analytics_flags "virtualization=$on" ;;
-        workload|pod)
-            if [[ $support_rc -ne 0 ]]; then
-                log_error "This MCO CRD does not have ${only} right-sizing"
-                exit 1
-            fi
-            patch_mco_analytics_flags "${only}=$on"
-            ;;
+    local feature="$1"
+    case "$feature" in
+        ns)   feature="namespace" ;;
+        virt) feature="virtualization" ;;
     esac
+    patch_mco_analytics_flags "$feature=$2"
 }
 
 # Turn right-sizing on; the twin of do_disable, with the same arguments and exits.
@@ -437,27 +441,30 @@ do_disable() {
 # Print the right-sizing mode and state: MCO CR flags, AddOnDeploymentConfig
 # variables and addon specHash (MCOA mode), the Policies or, per cluster, the
 # ManifestWork PrometheusRules with any vendor override, ConfigMaps, and
-# COO/Perses (MCOA mode with right-sizing on).
+# COO/Perses (MCOA mode with right-sizing on). In MCOA mode a ManagedCluster that is
+# being deleted is named, not checked (mc_deleting_names says why).
 # Stdout: the report (errors go to stderr). Reads the cluster only.
-# Returns: 0; 1 the mode could not be read.
+# Returns: 0 printed, also when there is no MCO CR; 1 the MCO CR could not be read
+#   (the exit code of a switch too, which has then been made).
 do_status() {
-    if ! resource_exists mco "$MCO_NAME"; then
-        log_step "Right-Sizing Status"
-        echo ""
+    log_step "Right-Sizing Status"
+    echo ""
+
+    local mco_json
+    if ! mco_json=$(mco_cr_json); then
+        log_error "Could not read the MCO CR '$MCO_NAME'"
+        return 1
+    fi
+    if [[ -z "$mco_json" ]]; then
         log_warn "MCO CR not found. Set up observability first:"
         log_info "  bin/setup-observability"
         return 0
     fi
 
-    log_step "Right-Sizing Status"
-    echo ""
-
     # Current mode
-    local mode
-    mode=$(get_current_mode) || { log_error "Could not read the right-sizing mode"; return 1; }
-    local annotation
-    annotation=$(get_resource_field mco "$MCO_NAME" "" \
-        "{.metadata.annotations.${RS_ANNOTATION//./\\.}}" || echo "")
+    local mode annotation
+    mode=$(get_current_mode "$mco_json")
+    annotation=$(mco_cr_field "$mco_json" ".metadata.annotations[\"$RS_ANNOTATION\"]")
 
     if [[ "$mode" == "mcoa" ]]; then
         log_success "Mode: MCOA (ManifestWork-based)  [annotation=$annotation]"
@@ -467,7 +474,7 @@ do_status() {
 
     # MCO CR state: namespace|virtualization|workload|pod
     local ns_state virt_state wl_state pod_state
-    IFS='|' read -r ns_state virt_state wl_state pod_state <<< "$(get_rs_state)"
+    IFS='|' read -r ns_state virt_state wl_state pod_state <<< "$(mco_rs_flags "$mco_json")"
     local rs_active=false
     [[ "$ns_state" == "true" || "$virt_state" == "true" || "$wl_state" == "true" || "$pod_state" == "true" ]] && rs_active=true
 
@@ -503,11 +510,14 @@ do_status() {
         # check and the ManifestWork one below (empty when the read failed).
         echo ""
         log_info "ManagedClusterAddon specHash:"
-        local mc_specHash_ok=true
+        local mc_specHash_ok=true deleting
         if ! vendors=$(mc_vendor_json); then
             vendors=""
             log_error "  Could not read the ManagedClusters: no cluster is checked here or under ManifestWork PrometheusRules"
         fi
+        deleting=$(mc_deleting_names "$vendors")
+        vendors=$(mc_not_deleting "$vendors")
+        [[ -z "$deleting" ]] || log_warn "  Not checked here or under ManifestWork PrometheusRules, being deleted: $deleting"
         for mc_name in $(jq -r '.[].name' <<< "$vendors"); do
             local spec_hash
             spec_hash=$($KUBE_CLI get managedclusteraddon "$MCOA_NAME" -n "$mc_name" \
@@ -539,16 +549,10 @@ do_status() {
     log_info "Hub Resources:"
     if [[ "$mode" == "mco" ]]; then
         # Policies
-        if resource_exists policy rs-prom-rules-policy "$GLOBAL_SET_NAMESPACE"; then
-            log_success "  Policy (namespace): exists"
-        else
-            $ns_not_found_log "  Policy (namespace): not found"
-        fi
-        if resource_exists policy rs-virt-prom-rules-policy "$GLOBAL_SET_NAMESPACE"; then
-            log_success "  Policy (virtualization): exists"
-        else
-            $virt_not_found_log "  Policy (virtualization): not found"
-        fi
+        _log_hub_resource "Policy (namespace)" "$ns_not_found_log" policy.policy.open-cluster-management.io \
+            rs-prom-rules-policy "$(rs_policy_namespace "$mco_json" rs-namespace-config)"
+        _log_hub_resource "Policy (virtualization)" "$virt_not_found_log" policy.policy.open-cluster-management.io \
+            rs-virt-prom-rules-policy "$(rs_policy_namespace "$mco_json" rs-virt-config)"
     else
         # MCOA uses in-memory predicate evaluation (no Placement CRs)
         log_info "  Cluster selection: in-memory predicate evaluation (no Placement CRs)"
@@ -615,45 +619,28 @@ do_status() {
     # ConfigMaps
     echo ""
     log_info "ConfigMaps:"
-    if resource_exists configmap rs-namespace-config "$OBS_NAMESPACE"; then
-        log_success "  rs-namespace-config: exists"
-    else
-        $ns_not_found_log "  rs-namespace-config: not found"
-    fi
-    if resource_exists configmap rs-virt-config "$OBS_NAMESPACE"; then
-        log_success "  rs-virt-config: exists"
-    else
-        $virt_not_found_log "  rs-virt-config: not found"
-    fi
+    _log_hub_resource rs-namespace-config "$ns_not_found_log" configmap rs-namespace-config "$OBS_NAMESPACE"
+    _log_hub_resource rs-virt-config "$virt_not_found_log" configmap rs-virt-config "$OBS_NAMESPACE"
     if workload_pod_rs_supported || [[ "$wl_state" != "unset" || "$pod_state" != "unset" ]]; then
-        if resource_exists configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"; then
-            log_success "  $RS_WORKLOAD_CONFIGMAP: exists"
-        else
-            $wl_not_found_log "  $RS_WORKLOAD_CONFIGMAP: not found"
-        fi
-        if resource_exists configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"; then
-            log_success "  $RS_POD_CONFIGMAP: exists"
-        else
-            $pod_not_found_log "  $RS_POD_CONFIGMAP: not found"
-        fi
+        _log_hub_resource "$RS_WORKLOAD_CONFIGMAP" "$wl_not_found_log" configmap "$RS_WORKLOAD_CONFIGMAP" "$OBS_NAMESPACE"
+        _log_hub_resource "$RS_POD_CONFIGMAP" "$pod_not_found_log" configmap "$RS_POD_CONFIGMAP" "$OBS_NAMESPACE"
     fi
 
     # COO + Perses (only relevant in MCOA mode with RS active)
     if [[ "$mode" == "mcoa" && "$rs_active" == "true" ]]; then
         echo ""
         log_info "Cluster Observability Operator (COO):"
-        local coo_ns="openshift-cluster-observability-operator"
-        if check_coo_installed; then
-            local coo_phase
-            coo_phase=$($KUBE_CLI get csv -n openshift-operators --no-headers 2>/dev/null | grep -i cluster-observability-operator | awk '{print $NF}' || true)
-            log_success "  COO: installed (${coo_phase:-unknown})"
-        else
-            log_error "  COO: not installed (required for Perses dashboards)"
-        fi
+        local coo coo_rc=0
+        coo=$(coo_csv) || coo_rc=$?
+        case "$coo_rc" in
+            0) log_success "  COO: installed (${coo##* })" ;;
+            1) log_error "  COO: not installed (required for Perses dashboards)" ;;
+            *) log_error "  COO: could not be read" ;;
+        esac
 
         # Perses pod
         local perses_phase
-        perses_phase=$($KUBE_CLI get pods -n "$coo_ns" --no-headers 2>/dev/null | awk '/^perses-/{print $3; exit}')
+        perses_phase=$(perses_pod | awk '{print $3}') || perses_phase="could not be read"
         if [[ "$perses_phase" == "Running" ]]; then
             log_success "  Perses pod: Running"
         elif [[ -n "$perses_phase" ]]; then

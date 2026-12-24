@@ -78,6 +78,7 @@ Stand-alone helpers (Python) live in `utility/`; see `utility/README.md`. They d
 
 - Use `grep ... >/dev/null` instead of `grep -q` when piped with `set -o pipefail` (grep -q causes SIGPIPE/exit 141)
 - Use `|| true` not `|| echo 0` after `grep -c` (grep -c outputs its count to stdout even on no-match; `|| echo 0` doubles it). Same after `cmd | wc -l`: with `pipefail` a failed `cmd` gives two zeros, and the number test on them is false
+- Read the first line with `awk 'NR==1'`, not with `head -1`, when the pipe has a fallback: `x=$(cmd | head -1 || echo unknown)` can hold both values (`head` closes the pipe early, `cmd` ends with SIGPIPE, and with `pipefail` the fallback runs too)
 - Write `${arr[@]+"${arr[@]}"}` for an array that can be empty (macOS bash 3.2 with `set -u` aborts on `"${arr[@]}"`)
 - Start an EXIT handler that must finish with `trap '' INT TERM HUP PIPE`, and send its output through `cat` as `e2e_on_exit` does (Ctrl-C on `script | tee log` also ends `tee`, and the handler's next line of output would end the handler)
 - Use `subscription.operators.coreos.com` for OLM subscriptions (ACM registers its own `Subscription` CRD under `apps.open-cluster-management.io`, causing API group collision)

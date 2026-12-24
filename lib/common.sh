@@ -23,13 +23,20 @@ log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 log_step()    { echo -e "${CYAN}==> ${BOLD}$*${NC}"; }
 log_substep() { echo -e "    ${BLUE}-> $*${NC}"; }
 
+# Print the API URL of the current cluster, "unknown" when it cannot be read. awk reads
+# to the end: after `head -1` the client can fail on its next line (SIGPIPE).
+cluster_api_url() {
+    local url
+    url=$($KUBE_CLI cluster-info --request-timeout=10s 2>/dev/null | awk 'NR==1 {print $NF}') || url=""
+    echo "${url:-unknown}"
+}
+
 # Print the cluster this script will act on. Call after init_hub_context so
 # ACM_NAMESPACE has been detected. Logs to stdout (status banners, not captured).
 log_target_cluster() {
-    local api_url context
-    api_url=$($KUBE_CLI cluster-info 2>/dev/null | grep -o 'https://[^ ]*' | head -1 || echo "unknown")
+    local context
     context=$($KUBE_CLI config current-context 2>/dev/null || echo "unknown")
-    echo -e "${BOLD}Target Cluster:${NC} $api_url"
+    echo -e "${BOLD}Target Cluster:${NC} $(cluster_api_url)"
     echo -e "${BOLD}Context:${NC}        $context"
     echo -e "${BOLD}ACM Namespace:${NC}  $ACM_NAMESPACE"
     echo ""
@@ -159,6 +166,23 @@ not_resource_exists() {
     fi
 }
 
+# managed_cluster_rows prints one line per ManagedCluster for the status commands: name,
+# hub accepted, available, joined, created. Not the default table by column number: an
+# empty cell there (a cluster without a URL) shifts the rest. No rows while ACM is still
+# installing (no CRD). Returns 1 with an error when the clusters could not be read.
+managed_cluster_rows() {
+    local err columns='NAME:.metadata.name,ACCEPTED:.spec.hubAcceptsClient'
+    columns+=',AVAILABLE:.status.conditions[?(@.type=="ManagedClusterConditionAvailable")].status'
+    columns+=',JOINED:.status.conditions[?(@.type=="ManagedClusterJoined")].status'
+    columns+=',CREATED:.metadata.creationTimestamp'
+    if ! { err=$(kube_retry $KUBE_CLI get managedcluster --no-headers -o custom-columns="$columns" \
+            --request-timeout=15s 2>&1 >&3); } 3>&1; then
+        [[ "$err" != *"doesn't have a resource type"* ]] || return 0
+        log_error "Could not read the ManagedClusters: $err"
+        return 1
+    fi
+}
+
 # Get a jsonpath value from a resource
 get_resource_field() {
     local type="$1" name="$2" namespace="${3:-}" jsonpath="$4"
@@ -225,21 +249,29 @@ rs_expected_dashboards() {
     echo "$n"
 }
 
-# rs_expected_dashboards_present succeeds when every dashboard required by the
-# enabled features exists. Extra leftover dashboards do not make the check pass.
-rs_expected_dashboards_present() {
-    local ns="$1" virt="$2" wl="$3" pod="$4" db
+# rs_missing_dashboards ns virt workload pod prints every dashboard required by the
+# enabled features that the hub does not have. Extra leftover dashboards do not count.
+# Returns 1 when the dashboards could not be read.
+rs_missing_dashboards() {
+    local ns="$1" virt="$2" wl="$3" pod="$4" have db
     local -a names=()
     [[ "$ns" == "true" ]] && names+=("acm-rs-namespace-overview")
     if [[ "$virt" == "true" ]]; then
         names+=("acm-rightsizing-openshift-virtualization" "acm-rightsizing-vm-overestimation" "acm-rightsizing-vm-underestimation")
     fi
-    [[ "$wl" == "true" ]] && names+=("acm-rs-workload-overview" "acm-rs-workload-detail")
-    [[ "$pod" == "true" ]] && names+=("acm-rs-pod-overview" "acm-rs-pod-detail")
-    for db in "${names[@]}"; do
-        $KUBE_CLI get persesdashboard "$db" -n "$ANALYTICS_NAMESPACE" --request-timeout=10s >/dev/null 2>&1 || return 1
+    [[ "$wl" == "true" ]] && names+=("${RS_WORKLOAD_DASHBOARDS[@]}")
+    [[ "$pod" == "true" ]] && names+=("${RS_POD_DASHBOARDS[@]}")
+    have=$(kube_retry $KUBE_CLI get persesdashboard -n "$ANALYTICS_NAMESPACE" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=10s 2>/dev/null) || return 1
+    for db in ${names[@]+"${names[@]}"}; do
+        grep -Fx "$db" <<< "$have" >/dev/null || echo "$db"
     done
-    return 0
+}
+
+# rs_expected_dashboards_present succeeds when none of them is missing.
+rs_expected_dashboards_present() {
+    local missing
+    missing=$(rs_missing_dashboards "$@") && [[ -z "$missing" ]]
 }
 
 # count_managed_rs_dashboards prints how many namespace, virtualization,

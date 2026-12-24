@@ -515,6 +515,7 @@ verify_rs_cleanup() {
     done
 }
 
+# Print the state of the observability install (MCO, object storage, components) and the clusters.
 do_status() {
     log_step "Observability Status"
     echo ""
@@ -588,16 +589,15 @@ do_status() {
     # ManagedClusters
     echo ""
     log_info "ManagedClusters:"
-    $KUBE_CLI get managedcluster --no-headers 2>/dev/null | while read -r line; do
-        local name status
-        name=$(echo "$line" | awk '{print $1}')
-        status=$(echo "$line" | awk '{print $4}')
-        if [[ "$status" == "True" ]]; then
+    local rows name avail
+    rows=$(managed_cluster_rows) || return 1
+    while read -r name _ avail _; do
+        if [[ "$avail" == "True" ]]; then
             log_success "  $name: Available"
-        else
-            log_warn "  $name: $status"
+        elif [[ -n "$name" ]]; then
+            log_warn "  $name: Available=$avail"
         fi
-    done
+    done <<< "$rows"
 
     echo ""
 }

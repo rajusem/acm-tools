@@ -459,9 +459,9 @@ check_mca_crd_terminating() {
     fi
 }
 
-# Check that the operator behind the Perses dashboards is installed and that there
-# are dashboards. Only MCOA mode with a right-sizing feature on needs them: always
-# on 5.x, on 2.17 when the MCO CR has the right-sizing-capable annotation.
+# Check that the operator behind the Perses dashboards is installed and that the
+# dashboards of every enabled right-sizing feature are there. Only MCOA mode needs
+# them: always on 5.x, on 2.17 when the MCO CR has the right-sizing-capable annotation.
 check_coo_perses() {
     local annotation rs_enabled coo_ns coo_csv=""
     annotation=$($KUBE_CLI get mco "$MCO_NAME" \
@@ -489,18 +489,29 @@ check_coo_perses() {
         [[ -z "$coo_csv" ]] || break
     done
 
+    local reason="Look for the reason in MCOA's log, and up to ACM 5.0 also in the ManifestWork of the hub:
+         oc logs -n $OBS_NAMESPACE deployment/multicluster-observability-addon-manager | grep -iE 'perses|coo|cluster.observability.operator' | tail -20
+         oc get manifestwork -A -o json | grep 'Failed to apply manifest:'"
     if [[ -z "$coo_csv" ]]; then
-        add_issue "WARN" "COO not installed (required for Perses dashboards in MCOA mode)" \
-            "Check MCOA ManifestWork for local-cluster: oc get manifestwork -n local-cluster"
+        add_issue "WARN" "COO not installed (required for Perses dashboards in MCOA mode)" "$reason"
     else
-        local perses_count
-        perses_count=$($KUBE_CLI get persesdashboard -A --no-headers \
-            --request-timeout=10s 2>/dev/null | wc -l | tr -d ' ' || true)
-        if [[ "$perses_count" -eq 0 ]]; then
-            add_issue "WARN" "COO installed but no Perses dashboards found" \
-                "Check: oc get persesdashboard -A"
+        # COO ships dashboards of its own, so a plain count proves nothing.
+        local cm missing ns=false virt=false wl=false pod=false
+        for cm in $rs_enabled; do
+            case "$cm" in
+                rs-namespace-config)      ns=true ;;
+                rs-virt-config)           virt=true ;;
+                "$RS_WORKLOAD_CONFIGMAP") wl=true ;;
+                "$RS_POD_CONFIGMAP")      pod=true ;;
+            esac
+        done
+        if ! missing=$(rs_missing_dashboards "$ns" "$virt" "$wl" "$pod"); then
+            add_issue "WARN" "COO/Perses: could not read the dashboards" \
+                "Check: oc get persesdashboard -n $ANALYTICS_NAMESPACE"
+        elif [[ -n "$missing" ]]; then
+            add_issue "WARN" "COO installed but right-sizing Perses dashboards are missing: ${missing//$'\n'/ }" "$reason"
         else
-            record_pass "COO/Perses: $perses_count dashboard(s)"
+            record_pass "COO/Perses: all $(rs_expected_dashboards "$ns" "$virt" "$wl" "$pod") right-sizing dashboard(s) found"
         fi
     fi
 }
@@ -570,24 +581,29 @@ check_spoke_metrics_collector() {
     fi
 }
 
+# Check that every spoke has a KlusterletAddonConfig: ACM deploys no policy addons
+# without it. A failed read is an issue of its own, not "missing" and not a pass.
 check_klusterletaddonconfig() {
-    local mc_list
-    mc_list=$($KUBE_CLI get managedcluster -o jsonpath='{range .items[?(@.metadata.labels.local-cluster!="true")]}{.metadata.name}{"\n"}{end}' \
-        --request-timeout=10s 2>/dev/null || echo "")
+    # A label selector: a jsonpath filter with != leaves out every cluster without the label.
+    local mc mc_list kac_list missing=0
+    if ! mc_list=$(kube_retry $KUBE_CLI get managedcluster -l 'local-cluster!=true' \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=10s 2>/dev/null) ||
+       ! kac_list=$(kube_retry $KUBE_CLI get klusterletaddonconfig -A \
+            -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' --request-timeout=10s 2>/dev/null); then
+        add_issue "WARN" "KlusterletAddonConfig: could not read the ManagedClusters or their KlusterletAddonConfigs" \
+            "Check: oc get managedcluster && oc get klusterletaddonconfig -A"
+        return
+    fi
 
     if [[ -z "$mc_list" ]]; then
         record_pass "KlusterletAddonConfig: no non-hub clusters"
         return
     fi
 
-    local missing=0
     for mc in $mc_list; do
-        local kac
-        kac=$($KUBE_CLI get klusterletaddonconfig -n "$mc" --no-headers \
-            --request-timeout=10s 2>/dev/null || echo "")
-        if [[ -z "$kac" ]]; then
+        if ! grep -Fx "$mc" <<< "$kac_list" >/dev/null; then
             add_issue "WARN" "$mc: KlusterletAddonConfig missing (Policy addons won't deploy)" \
-                "bin/add-managed-cluster add $mc --force-import"
+                "Create it as in docs/TROUBLESHOOTING.md, 'Policy Addons Not Deployed on Spoke'"
             ((missing++)) || true
         fi
     done
@@ -852,8 +868,7 @@ print_summary() {
     acm_version=$($KUBE_CLI get mch multiclusterhub -n "$ACM_NAMESPACE" \
         -o jsonpath='{.status.currentVersion}' --request-timeout=10s 2>/dev/null || echo "N/A")
     local cluster_url
-    cluster_url=$($KUBE_CLI cluster-info --request-timeout=10s 2>/dev/null | head -1 | \
-        sed 's/.*at //' | sed 's/\x1b\[[0-9;]*m//g' || echo "unknown")
+    cluster_url=$(cluster_api_url)
     log_step "Cluster Diagnostics (ACM $acm_version, $cluster_url)"
     print_separator
 

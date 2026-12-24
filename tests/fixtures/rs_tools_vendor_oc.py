@@ -20,6 +20,7 @@ Every call is appended to state["calls"] as typed.
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 RS_RULES = ("acm-rs-namespace-prometheus-rules", "acm-rs-virt-prometheus-rules",
@@ -85,6 +86,18 @@ def jsonpath(obj, expr):
     return ""
 
 
+def cell(obj, expr):
+    """One cell of -o custom-columns: a plain path or the status of a condition."""
+    condition = re.fullmatch(r'\.status\.conditions\[\?\(@\.type=="(\w+)"\)\]\.status', expr)
+    if condition:
+        value = next((c["status"] for c in obj["status"].get("conditions", []) if c["type"] == condition[1]), None)
+    else:
+        value = obj
+        for key in expr.strip(".").split("."):
+            value = value.get(key, {})
+    return "<none>" if value in (None, {}) else str(value).lower() if isinstance(value, bool) else value
+
+
 def main():
     path = Path(os.environ["RS_TOOLS_TEST_STATE"])
     state = json.loads(path.read_text())
@@ -132,7 +145,12 @@ def main():
     elif args[:2] == ["get", "mco"]:
         emit(state["mco"] if output == "json" else jsonpath(state["mco"], output))
     elif args[:2] == ["get", "managedcluster"]:
-        names = [c["metadata"]["name"] for c in state["mcs"]]
+        hub = {c["metadata"]["name"]: c["metadata"]["labels"].get("local-cluster") for c in state["mcs"]}
+        names = list(hub)
+        if "local-cluster!=true" in args:
+            names = [n for n in names if hub[n] != "true"]
+        elif "local-cluster!=" in output:   # the real jsonpath filter drops an item without the label, too
+            names = [n for n in names if hub[n] not in (None, "true")]
         if "mc_list" in fail and not name:
             return failed_read()
         if name:
@@ -146,6 +164,10 @@ def main():
             emit({"apiVersion": "v1", "kind": "List", "items": state["mcs"]})
         elif output == "name":
             emit("\n".join("managedcluster.cluster.open-cluster-management.io/" + n for n in names))
+        elif output.startswith("custom-columns="):
+            columns = [column.split(":", 1)[1] for column in output.split("=", 1)[1].split(",")]
+            emit("\n".join("   ".join(cell(c, expr) for expr in columns)
+                           for c in state["mcs"] if c["metadata"]["name"] in names))
         else:
             emit(" ".join(names))
     elif args[:2] == ["get", "manifestwork"] or args[1].startswith("manifestwork"):

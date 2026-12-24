@@ -469,7 +469,7 @@ spec:
 EOF
 ```
 
-This is now handled automatically by `add-managed-cluster add`.
+`add-managed-cluster add` does this for a new import. It leaves a cluster that is already Available as it is.
 
 ---
 

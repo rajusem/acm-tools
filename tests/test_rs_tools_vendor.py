@@ -28,6 +28,10 @@ YELLOW = "\x1b[1;33m"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 OVERRIDE = "mcoa-override-vendor"
 TRIGGER = "rs-e2e-vendor-trigger"
+# The dashboards of namespace, virtualization (3), workload (2) and pod (2) right-sizing.
+DASHBOARDS = ["acm-rs-namespace-overview", "acm-rightsizing-openshift-virtualization", "acm-rightsizing-vm-overestimation",
+              "acm-rightsizing-vm-underestimation", "acm-rs-workload-overview", "acm-rs-workload-detail",
+              "acm-rs-pod-overview", "acm-rs-pod-detail"]
 NOTE = f"The {TRIGGER} label comes from rs-e2e phase 9f"
 # Seen on a real hub: a few reads in a hundred stall like this, and the next one works.
 TIMEOUT = {"error": "net/http: request canceled (Client.Timeout or context cancellation while reading body)"}
@@ -105,6 +109,20 @@ class Base(unittest.TestCase):
 
 class LibTests(Base):
     """The shared vendor helpers in lib/common.sh."""
+
+    def test_every_expected_dashboard_must_be_there(self):
+        """What rs-status and rs-mode-switch ask. A leftover dashboard does not stand in for a missing one."""
+        for answer, present in (("\n".join(DASHBOARDS[:4]), "yes"), ("\n".join(DASHBOARDS[1:5]), "no"),
+                                ({"error": "Error from server: synthetic failure"}, "no")):
+            with self.subTest(answer=answer):
+                self.write(state(raw={"get persesdashboard -n observability-analytics": answer}))
+                self.assertEqual(self.out("rs_expected_dashboards_present true true false false && echo yes || echo no\n"), present + "\n")
+
+    def test_the_cluster_url_is_one_line(self):
+        """The real oc writes more after the URL, and fails when the reader has gone."""
+        slow = 'slow() { echo "running at https://hub.invalid:6443"; /bin/sleep 0.3; echo more; }\n'
+        self.assertEqual(self.out(slow + "KUBE_CLI=slow; cluster_api_url; KUBE_CLI=false; cluster_api_url\n"),
+                         "https://hub.invalid:6443\nunknown\n")
 
     def test_vendor_json_follows_mcoa(self):
         """The override decides when set; otherwise labels and the claim do."""
@@ -548,6 +566,52 @@ class RsModeSwitchTests(Base):
         self.assertIn("lift: oc --context=hub patch managedcluster overridden --type=merge", out)
 
 
+class ClusterListTests(Base):
+    """The status commands of the setup tools, each with its own list of ManagedClusters."""
+
+    def test_a_joined_cluster_is_not_an_available_one(self):
+        mcs = [cluster(name) for name in ("up", "down", "new")]
+        for mc, available in zip(mcs, ("True", "Unknown", None)):
+            conditions = {"ManagedClusterJoined": "True", "ManagedClusterConditionAvailable": available}
+            mc["status"]["conditions"] = [{"type": k, "status": v} for k, v in conditions.items() if v]
+        self.write(state(mcs=mcs, raw={"api-resources": "managedclusters"}))
+        for tool, expected in (
+                ("setup-observability", ("[OK] up: Available", "[WARN] down: Available=Unknown", "[WARN] new: Available=<none>")),
+                ("install-custom-acm", ("[OK] up (hub=true, available=True)", "[WARN] down (hub=true, available=Unknown)",
+                                        "[WARN] new (hub=true, available=<none>)")),
+                ("add-managed-cluster", ("up true True True <none>", "down true Unknown True <none>", "new true <none> True <none>",
+                                         "[INFO] Total: 3 cluster(s), 1 available"))):
+            with self.subTest(tool=tool):
+                result = self.run_tool("bin/" + tool, "status")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = [" ".join(ANSI.sub("", row).split()) for row in result.stdout.splitlines()]
+                for row in expected:
+                    self.assertIn(row, rows)
+
+    def test_an_unreadable_list_is_an_error(self):
+        """Not "no clusters" and not a silent end. One slow answer is tried again."""
+        listing = "get managedcluster --no-headers"
+        slow = "net/http: request canceled (Client.Timeout exceeded while awaiting headers)"
+        no_crd = 'error: the server doesn\'t have a resource type "managedcluster"'
+        for title, mcs, answer, code, count in (
+                ("failed read", [cluster("one")], {"error": "Error from server: synthetic failure"}, 1, None),
+                ("one timeout", [cluster("one")], [{"error": slow}], 0, 1),
+                ("no cluster", [], [], 0, 0),
+                ("ACM still installing", [], {"error": no_crd}, 0, 0)):
+            for tool in ("setup-observability", "install-custom-acm", "add-managed-cluster"):
+                with self.subTest(title, tool=tool):
+                    self.write(state(mcs=mcs, raw={"api-resources": "managedclusters", listing: answer}))
+                    result = self.run_tool("bin/" + tool, "status")
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                    self.assertEqual("Could not read the ManagedClusters: Error from server" in result.stderr, code == 1)
+                    self.assertEqual("No managed clusters found" in result.stdout, count == 0 and tool == "add-managed-cluster")
+                    self.assertEqual(len(re.findall(r"\bone\b", ANSI.sub("", result.stdout))), count or 0)
+                    if not count:
+                        self.assertNotRegex(result.stdout, "(?i)available=")
+                    if tool == "install-custom-acm" and count is not None:
+                        self.assertIn(f"ManagedClusters: {count}\n", result.stdout)
+
+
 class ClusterDiagnoseTests(Base):
     """The RS checks of cluster-diagnose, with recording stubs for its report functions."""
 
@@ -653,21 +717,68 @@ class ClusterDiagnoseTests(Base):
         csv = "cluster-observability-operator.v1.0.0   Cluster Observability Operator   1.0.0   Succeeded"
         first = {"get csv -n openshift-cluster-observability-operator": csv}
         second = {"get csv -n openshift-operators": "other.v1   Other   1.0.0   Succeeded\n" + csv}
-        boards = {"get persesdashboard": "ns   one\nns   two"}
-        no_boards = {"get persesdashboard": {"error": "No resources found"}}
-        unreadable = {"get mco observability": {"error": "Error from server: synthetic failure"}}
+        listed = "get persesdashboard -n observability-analytics"
+        # The operator has dashboards of its own; right-sizing needs one for namespaces and three for VMs.
+        no_boards = {listed: "", "get persesdashboard -A": "openshift-operators   one\nopenshift-operators   two"}
+        boards = {**no_boards, listed: "\n".join(DASHBOARDS[:4])}
+        failure = {"error": "Error from server: synthetic failure"}
+        unreadable = {"get mco observability": failure}
+        lost = "ISSUE WARN COO installed but right-sizing Perses dashboards are missing: "
         for release, options, expected in (
-                ("5.1", {"raw": {**first, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
-                ("5.0", {"raw": {**second, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
-                ("2.17", {"annotation": "v1", "raw": {**second, **boards}}, "PASS COO/Perses: 2 dashboard(s)\n"),
+                ("5.1", {"raw": {**first, **boards}}, "PASS COO/Perses: all 4 right-sizing dashboard(s) found\n"),
+                ("5.0", {"raw": {**second, **boards}}, "PASS COO/Perses: all 4 right-sizing dashboard(s) found\n"),
+                ("2.17", {"annotation": "v1", "raw": {**second, **boards}}, "PASS COO/Perses: all 4 right-sizing dashboard(s) found\n"),
                 ("2.17", {"raw": boards}, "SKIP COO/Perses: MCO mode (not applicable)\n"),
-                ("5.1", {"raw": {**first, **no_boards}}, "ISSUE WARN COO installed but no Perses dashboards found FIX"),
+                ("5.1", {"raw": {**first, **no_boards}}, lost + " ".join(DASHBOARDS[:4]) + " FIX"),
+                ("5.1", {"raw": {**first, listed: "\n".join(["my-acm-rs-namespace-overview-2"] + DASHBOARDS[1:4])}},
+                 lost + "acm-rs-namespace-overview FIX"),
+                ("5.1", {"raw": {**first, listed: failure}}, "ISSUE WARN COO/Perses: could not read the dashboards FIX"),
+                ("5.1", {"raw": {**first, listed: [TIMEOUT, "\n".join(DASHBOARDS)]}},   # a stalled read is tried again
+                 "PASS COO/Perses: all 4 right-sizing dashboard(s) found\n"),
                 ("5.1", {"raw": boards}, "ISSUE WARN COO not installed (required for Perses dashboards in MCOA mode) FIX"),
                 ("5.1", {"enabled": False}, "SKIP COO/Perses: right-sizing is off (not applicable)\n"),
                 ("5.1", {"raw": unreadable}, "SKIP COO/Perses: could not read the MCO CR\n")):
             with self.subTest(release=release, options=options):
                 self.write(state(**options))
                 out = self.check(release=release, name="check_coo_perses")
+                self.assertTrue(out.startswith(expected), out)
+                self.assertEqual(out.count("ISSUE ") + out.count("PASS ") + out.count("SKIP "), 1, out)
+
+    def test_every_enabled_feature_needs_its_dashboards(self):
+        csv = "cluster-observability-operator.v1.0.0   Cluster Observability Operator   1.0.0   Succeeded"
+        for features, boards, expected in (
+                (("workload", "pod"), DASHBOARDS, "PASS COO/Perses: all 8 right-sizing dashboard(s) found\n"),
+                (("workload", "pod"), DASHBOARDS[:4], "ISSUE WARN COO installed but right-sizing Perses dashboards are missing: "
+                 + " ".join(DASHBOARDS[4:]) + " FIX"),
+                (("workload",), DASHBOARDS[:6], "PASS COO/Perses: all 6 right-sizing dashboard(s) found\n"),
+                (("pod",), DASHBOARDS[:6], "ISSUE WARN COO installed but right-sizing Perses dashboards are missing: "
+                 "acm-rs-pod-overview acm-rs-pod-detail FIX")):
+            with self.subTest(features=features, boards=len(boards)):
+                data = state(raw={"get csv -n openshift-cluster-observability-operator": csv,
+                                  "get persesdashboard -n observability-analytics": "\n".join(boards)})
+                for name in features:
+                    data["mco"]["spec"]["capabilities"]["platform"]["analytics"][name + "RightSizingRecommendation"] = {"enabled": True}
+                self.write(data)
+                out = self.check(name="check_coo_perses")
+                self.assertTrue(out.startswith(expected), out)
+
+    def test_every_spoke_needs_a_klusterletaddonconfig(self):
+        """Spokes do not have the local-cluster label at all. A failed read is not "missing" and not a pass."""
+        mcs = [cluster("the-hub", {"local-cluster": "true"}), cluster("one", {"vendor": "OpenShift"}), cluster("two")]
+        listed = "get klusterletaddonconfig -A"
+        unread = "ISSUE WARN KlusterletAddonConfig: could not read the ManagedClusters or their KlusterletAddonConfigs FIX"
+        missing = "ISSUE WARN two: KlusterletAddonConfig missing (Policy addons won't deploy) FIX"
+        for options, expected in (
+                ({"mcs": mcs, "raw": {listed: "one\ntwo"}}, "PASS KlusterletAddonConfig: present on all spokes\n"),
+                ({"mcs": mcs, "raw": {listed: [TIMEOUT, "one\ntwo"], "get managedcluster -l": [TIMEOUT]}},
+                 "PASS KlusterletAddonConfig: present on all spokes\n"),
+                ({"mcs": mcs, "raw": {listed: "one\ntwo-b"}}, missing),
+                ({"mcs": mcs, "raw": {listed: {"error": "Error from server: synthetic failure"}}}, unread),
+                ({"mcs": mcs, "raw": {listed: "one\ntwo"}, "fail": ["mc_list"]}, unread),
+                ({"mcs": mcs[:1]}, "PASS KlusterletAddonConfig: no non-hub clusters\n")):
+            with self.subTest(options=options):
+                self.write(state(**options))
+                out = self.check(name="check_klusterletaddonconfig")
                 self.assertTrue(out.startswith(expected), out)
                 self.assertEqual(len(out.splitlines()), 1, out)
 

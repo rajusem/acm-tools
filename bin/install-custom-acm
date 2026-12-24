@@ -626,6 +626,7 @@ do_uninstall() {
     log_info "  $KUBE_CLI delete namespace $ACM_NAMESPACE"
 }
 
+# Print the state of the ACM install (subscription, CSV, MCH, image override) and the clusters.
 do_status() {
     log_target_cluster
     log_step "ACM Installation Status"
@@ -682,20 +683,16 @@ do_status() {
 
     # ManagedClusters
     echo ""
-    local mc_count
-    mc_count=$($KUBE_CLI get managedcluster --no-headers 2>/dev/null | wc -l | tr -d ' ')
-    log_info "ManagedClusters: $mc_count"
-    $KUBE_CLI get managedcluster --no-headers 2>/dev/null | while read -r line; do
-        local name hub avail
-        name=$(echo "$line" | awk '{print $1}')
-        hub=$(echo "$line" | awk '{print $2}')
-        avail=$(echo "$line" | awk '{print $4}')
+    local rows name hub avail
+    rows=$(managed_cluster_rows) || return 1
+    log_info "ManagedClusters: $(grep -c . <<< "$rows" || true)"
+    while read -r name hub avail _; do
         if [[ "$avail" == "True" ]]; then
             log_success "  $name (hub=$hub, available=$avail)"
-        else
-            log_warn "  $name (hub=$hub, available=${avail:-Unknown})"
+        elif [[ -n "$name" ]]; then
+            log_warn "  $name (hub=$hub, available=$avail)"
         fi
-    done
+    done <<< "$rows"
 }
 
 # --- Main ---

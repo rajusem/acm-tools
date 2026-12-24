@@ -8838,7 +8838,7 @@ print_summary() {
     print_separator
 
     local cluster_url
-    cluster_url=$($KUBE_CLI cluster-info 2>/dev/null | head -1 | awk '{print $NF}' || echo "unknown")
+    cluster_url=$(cluster_api_url)
     local mc_count
     mc_count=$($KUBE_CLI get managedcluster --no-headers 2>/dev/null | wc -l | tr -d ' ' || true)
     local mc_details=""
